@@ -1,0 +1,89 @@
+<p align="center">
+  <a href="https://github.com/bsk-iT"><img src="docs/brand/logo.svg" alt="BSK" width="130"></a>
+</p>
+
+<h1 align="center">omp-maestro</h1>
+
+<p align="center"><strong>O agente principal do OMP coordena; quem mexe no código são os subagentes.</strong></p>
+
+<p align="center"><strong>Português</strong> · <a href="README.en.md">English</a></p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licen%C3%A7a-MIT-3b82f6?labelColor=24292f" alt="Licença MIT"></a>
+  <a href="https://www.typescriptlang.org"><img src="https://img.shields.io/badge/TypeScript-3178c6?logo=typescript&logoColor=white&labelColor=24292f" alt="TypeScript"></a>
+  <a href="#testes"><img src="https://img.shields.io/badge/testes-Bun-f9f1e1?logo=bun&logoColor=white&labelColor=24292f" alt="Testes com Bun"></a>
+  <a href="https://github.com/can1357/oh-my-pi"><img src="https://img.shields.io/badge/OMP-extens%C3%A3o-ef4444?labelColor=24292f" alt="Extensão do OMP"></a>
+  <a href="#instalação"><img src="https://img.shields.io/badge/Windows-PowerShell-0078d4?labelColor=24292f" alt="Instalador para Windows PowerShell"></a>
+  <a href="https://github.com/bsk-iT/omp-maestro"><img src="https://img.shields.io/badge/c%C3%B3digo-GitHub-8b5cf6?logo=github&labelColor=24292f" alt="Código no GitHub"></a>
+</p>
+
+<p align="center">Feito por <a href="https://github.com/bsk-iT">bsk-iT</a> · Extensão para o <a href="https://github.com/can1357/oh-my-pi">Oh My Pi (OMP)</a> · Combina com o <a href="https://github.com/bsk-iT/omp-verdict">omp-verdict</a></p>
+
+---
+
+Pedir ao modelo para "só coordenar" não impede que ele edite tudo sozinho. O Maestro impede: com ele ligado, o agente principal planeja, delega e confere, e as ferramentas de código ficam com os subagentes.
+
+- **Bloqueio de verdade:** a política nega por padrão e, a cada recusa, diz ao modelo o que fazer no lugar.
+- **Git com a sua confirmação:** branch, commit, push e PR passam por uma ferramenta própria, que pergunta antes de executar.
+- **Leve:** uma extensão TypeScript, sem servidor e sem dependências. Desligado, não injeta nada no contexto nem bloqueia nada.
+
+## Recursos
+
+| Parte | Conteúdo |
+|---|---|
+| Coordenação | o principal delega com `task`, acompanha, pergunta e mantém notas do Obsidian; shell, edição e leitura de código ficam bloqueados para ele. Exceção: se o `verifier` cair por falha do provedor e o Verdict liberar o principal como revisor, ele pode ler código e rodar testes, mas não editar |
+| `maestro_git` | `status`, `diff`, `log`, `branch`, `commit`, `push` e `pr`, sem shell, sem `force` e sem push direto em `main` ou `master` |
+| Conferência do commit | com uma aprovação do Verdict, compara os arquivos pedidos com os aprovados; se algum estiver fora, você escolhe entre só os aprovados (quando houver), todos ou cancelar |
+| Aviso no push | lista os commits ainda não publicados e marca os que não têm registro de aprovação |
+| Barreira nos subagentes | bloqueia no shell deles os comandos comuns de Git que gravam, publicam ou descartam trabalho; leitura, `git add`, testes e compilação continuam livres |
+
+## Como funciona
+
+1. `/maestro once` liga o modo.
+2. O principal divide o pedido e delega a investigação, o código e os testes a subagentes `task`.
+3. Com o [omp-verdict](https://github.com/bsk-iT/omp-verdict) ativo, o `verifier` revisa a entrega.
+4. Você confirma o commit, o push e o PR.
+
+O Verdict é opcional. Sem ele, o Maestro coordena normalmente e avisa que não há aprovação independente.
+
+## Instalação
+
+Requisitos: [OMP](https://github.com/can1357/oh-my-pi), Git e Windows PowerShell. Para abrir PR, também o [GitHub CLI](https://cli.github.com).
+
+```powershell
+git clone https://github.com/bsk-iT/omp-maestro.git
+powershell -ExecutionPolicy Bypass -File .\omp-maestro\deploy.ps1
+```
+
+O instalador copia a extensão para `~/.omp/agent/extensions/`, com backup do arquivo substituído, e não altera o `config.yml`. Use `-DryRun` para ver o que ele faria. Reinicie o OMP para carregar a extensão.
+
+## Uso
+
+| Comando | Ação |
+|---|---|
+| `/maestro once` | **Recomendado.** Vale por um ciclo de trabalho, correções incluídas, e desarma |
+| `/maestro on` | Mantém ligado na sessão |
+| `/maestro off` | Desliga e volta ao OMP normal |
+| `/maestro status` | Mostra modo, delegações, trabalhos em andamento e o estado do Verdict |
+
+Para publicar pelo `maestro_git`, use `/maestro on`: a ferramenta só funciona com o Maestro ligado, e o `once` pode desarmar antes do commit.
+
+## Limites
+
+- **Não é sandbox.** Scripts, hooks, ferramentas MCP e comandos montados em execução podem escapar da barreira de Git dos subagentes.
+- **O registro de aprovação fica em memória.** Depois de reiniciar o OMP, commits anteriores aparecem no push como "sem registro de aprovação".
+- **Hooks do repositório executam** nos commits e pushes que você autoriza, como no Git normal.
+
+A [referência técnica](docs/REFERENCIA.md) traz a lista completa do que é permitido, o funcionamento do commit e todos os limites conhecidos.
+
+## Testes
+
+```sh
+bun test
+```
+
+O teste de composição usa o `omp-verdict` clonado ao lado deste repositório e é pulado se ele não existir.
+
+## Licença
+
+[MIT](LICENSE).
