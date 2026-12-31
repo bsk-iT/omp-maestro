@@ -6,6 +6,8 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 const ENTRY_TYPE = "bsk.maestro";
 const QUERY_CHANNEL = "verdict:query";
+const HEALTH_CHANNEL = "maestro:health";
+const VERDICT_HEALTH_CHANNEL = "verdict:health";
 const STATUS_KEY = "maestro";
 
 /**
@@ -30,6 +32,10 @@ type VerdictAnswer = {
   paths?: string[];
   /** Verdict revision string shown at question time; absent/`null` on old Verdicts and clean trees. */
   revision?: string;
+  /** True when the root was fixed manually in the Verdict; absent on old Verdicts. */
+  pinned?: boolean;
+  /** Who fixed the root: operator (`/verdict on|once <folder>`) or delegation (Project root line / write destination). Absent on old Verdicts (= operator). */
+  pinnedBy?: "operator" | "delegation" | null;
 };
 
 const FREE_TOOLS: Record<string, true> = {
@@ -43,6 +49,8 @@ const FREE_TOOLS: Record<string, true> = {
   reflect: true,
   web_search: true,
   maestro_git: true,
+  maestro_locate_project: true,
+  maestro_fleet: true,
 };
 
 const READ_SCHEMES: Record<string, true> = {
@@ -137,6 +145,265 @@ const zoneRootOf = (realAbsolute: string): string | null => {
     const parent = path.dirname(dir);
     if (parent === dir) return null;
   }
+};
+
+/**
+ * Known project roots for name-only discovery: `<volume>:\Projetos` and any ancestor of the
+ * session cwd itself named `Projetos`. One directory listing each, depth 1, live — no disk
+ * sweep; only directory paths ever leave this code, never contents.
+ */
+const PROJECTS_DIR = "Projetos";
+
+const knownProjectRoots = (cwd: string): string[] => {
+  const resolved = path.resolve(cwd);
+  const roots: string[] = [path.join(path.parse(resolved).root, PROJECTS_DIR)];
+  for (let dir = resolved; ; dir = path.dirname(dir)) {
+    if (foldPath(path.basename(dir)) === foldPath(PROJECTS_DIR)) roots.push(dir);
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+  }
+  const seen = new Set<string>();
+  return roots.filter((root) => {
+    const key = foldPath(path.resolve(root));
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+};
+
+/** Direct child directories of the known roots (names only; symlinks to dirs count). */
+const projectDirs = (cwd: string): string[] => {
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  for (const root of knownProjectRoots(cwd)) {
+    let names: string[];
+    try {
+      names = fs.readdirSync(root);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (name.startsWith(".")) continue;
+      const abs = path.join(root, name);
+      let stat: fs.Stats | undefined;
+      try {
+        stat = fs.statSync(abs);
+      } catch {
+        stat = undefined;
+      }
+      if (!stat?.isDirectory()) continue;
+      const key = foldPath(path.resolve(abs));
+      if (seen.has(key)) continue;
+      seen.add(key);
+      dirs.push(abs);
+    }
+  }
+  return dirs;
+};
+
+/** Exact folder-name match (case folded on win32, like paths); a bare name, never a path. */
+const validProjectName = (value: unknown): string | null => {
+  const name = text(value)?.trim();
+  if (!name || name === "." || name === ".." || /[\\/]/.test(name) || /[\0-\u001f\u007f]/.test(name)) return null;
+  return name;
+};
+
+type ProjectMention = { name: string; candidates: string[] };
+
+type CatalogEntry = { name: string; root: string; aliases: string[] };
+type CatalogLoad = { file: string; status: "absent" | "ok" | "invalid"; entries: CatalogEntry[]; errors: string[] };
+
+let catalogCache: { file: string; mtimeMs: number; ctimeMs: number; size: number; load: CatalogLoad } | null = null;
+
+const catalogFileOf = (cwd: string): string => path.join(path.resolve(cwd), ".omp", "projects.json");
+
+const isExistingDir = (dir: string): boolean => {
+  try {
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/** Interpolation syntax in catalog data is refused: catalog text is data, never shell or instructions. */
+const hasInterpolation = (value: string): boolean => /\$\{|\$\(|`|%[A-Za-z_][A-Za-z0-9_]*%/.test(value);
+
+/** Catalog name/alias: same bare-name rules as folder names, plus no interpolation syntax. */
+const validCatalogToken = (value: unknown): string | null => {
+  const token = text(value)?.trim();
+  if (!token || token === "." || token === ".." || /[\\/]/.test(token) || /[\0-\u001f\u007f-\u009f]/.test(token) || hasInterpolation(token)) return null;
+  return token;
+};
+
+/**
+ * Optional local catalog at `<cwd>/.omp/projects.json`: {"projects":[{"name":…,"root":…,"aliases":[…]}]}.
+ * Never created here. Stat-only recheck per call; the file is re-read only when mtime/ctime/size
+ * change (`force` in doctor). Invalid entries are skipped with an error for doctor and never
+ * resolve; automatic discovery keeps working without the file.
+ */
+const loadCatalog = (cwd: string, force = false): CatalogLoad => {
+  const file = catalogFileOf(cwd);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    return { file, status: "absent", entries: [], errors: [] };
+  }
+  if (!stat.isFile()) return { file, status: "invalid", entries: [], errors: [`não é um arquivo regular: ${file}`] };
+  if (
+    !force &&
+    catalogCache &&
+    catalogCache.file === file &&
+    catalogCache.mtimeMs === stat.mtimeMs &&
+    catalogCache.ctimeMs === stat.ctimeMs &&
+    catalogCache.size === stat.size
+  ) {
+    return catalogCache.load;
+  }
+  const errors: string[] = [];
+  const entries: CatalogEntry[] = [];
+  if (stat.size > 1024 * 1024) {
+    errors.push(`arquivo grande demais (limite 1 MiB): ${file}`);
+  } else {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch (error) {
+      errors.push(`JSON inválido: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const body = errors.length ? undefined : record(parsed);
+    if (!errors.length && !body) errors.push('a raiz deve ser um objeto com a chave "projects"');
+    const listRaw = Array.isArray(body?.projects) ? (body.projects as unknown[]) : undefined;
+    if (!errors.length && !listRaw) errors.push('"projects" deve ser uma lista de projetos');
+    if (listRaw) {
+      for (let index = 0; index < listRaw.length; index += 1) {
+        const label = `projeto ${index + 1}`;
+        const entry = record(listRaw[index]);
+        if (!entry) {
+          errors.push(`${label}: entrada não é um objeto`);
+          continue;
+        }
+        const name = validCatalogToken(entry.name);
+        if (!name) {
+          errors.push(`${label}: "name" ausente ou inválido (nome puro, sem caminho)`);
+          continue;
+        }
+        const shown = `${label} "${name}"`;
+        const rawRoot = text(entry.root)?.trim();
+        if (!rawRoot) {
+          errors.push(`${shown}: "root" ausente ou inválido`);
+          continue;
+        }
+        if (/[\0-\u001f\u007f-\u009f]/.test(rawRoot) || hasInterpolation(rawRoot)) {
+          errors.push(`${shown}: "root" com caracteres de controle ou interpolação recusado: ${rawRoot}`);
+          continue;
+        }
+        if (/^[\\/][\\/]/.test(rawRoot)) {
+          errors.push(`${shown}: "root" de rede (UNC) recusado: ${rawRoot}`);
+          continue;
+        }
+        if (process.platform === "win32" && !/^[A-Za-z]:[\\/]/.test(rawRoot)) {
+          errors.push(`${shown}: "root" deve ser caminho absoluto com drive no Windows: ${rawRoot}`);
+          continue;
+        }
+        if (!path.isAbsolute(rawRoot)) {
+          errors.push(`${shown}: "root" deve ser caminho absoluto local: ${rawRoot}`);
+          continue;
+        }
+        if (rawRoot.split(/[\\/]+/).some((part) => part === "..")) {
+          errors.push(`${shown}: "root" com segmento ".." recusado: ${rawRoot}`);
+          continue;
+        }
+        const root = path.resolve(rawRoot);
+        if (!isExistingDir(root)) {
+          errors.push(`${shown}: raiz inexistente ou não é diretório: ${root}`);
+          continue;
+        }
+        const aliases: string[] = [];
+        let aliasesBad = false;
+        if (entry.aliases !== undefined) {
+          if (!Array.isArray(entry.aliases)) {
+            errors.push(`${shown}: "aliases" deve ser uma lista de nomes`);
+            aliasesBad = true;
+          } else {
+            for (const rawAlias of entry.aliases) {
+              const alias = validCatalogToken(rawAlias);
+              if (!alias) {
+                errors.push(`${shown}: apelido inválido (nome puro, sem caminho): ${String(rawAlias)}`);
+                aliasesBad = true;
+                break;
+              }
+              if (foldPath(alias) !== foldPath(name) && !aliases.some((kept) => foldPath(kept) === foldPath(alias))) aliases.push(alias);
+            }
+          }
+        }
+        if (!aliasesBad) entries.push({ name, root, aliases });
+      }
+    }
+  }
+  const load: CatalogLoad = { file, status: errors.length ? "invalid" : "ok", entries, errors };
+  catalogCache = { file, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size, load };
+  return load;
+};
+
+const catalogKeys = (entry: CatalogEntry): string[] => [entry.name, ...entry.aliases];
+
+/** Distinct roots for one token: automatic discovery plus valid catalog entries, deduped by path equality. */
+const resolveProjectCandidates = (cwd: string, query: string): string[] => {
+  const wanted = foldPath(query.trim());
+  const candidates: string[] = [];
+  const add = (dir: string): void => {
+    if (!candidates.some((kept) => samePath(kept, dir))) candidates.push(dir);
+  };
+  for (const dir of projectDirs(cwd)) {
+    if (foldPath(path.basename(dir)) === wanted) add(dir);
+  }
+  for (const entry of loadCatalog(cwd).entries) {
+    if (catalogKeys(entry).some((key) => foldPath(key) === wanted) && isExistingDir(entry.root)) add(entry.root);
+  }
+  return candidates;
+};
+
+/**
+ * Names mentioned in the prompt, matched as whole phrases: discovered folder names plus
+ * catalog names/aliases. Boundaries reject name characters (and a dot that continues a
+ * name, as in `app.dev`), so punctuation around a citation still matches; a hit contained
+ * in a longer hit at the same spot loses, so `Meu` inside a `Meu projeto` mention is not
+ * a mention of folder `Meu`. Catalog roots are stat-checked only when a key actually hits.
+ */
+const mentionedProjects = (cwd: string, prompt: string): ProjectMention[] => {
+  if (!prompt) return [];
+  const dirs = projectDirs(cwd);
+  const catalog = loadCatalog(cwd);
+  if (!dirs.length && !catalog.entries.length) return [];
+  type Hit = { name: string; dir: string; start: number; end: number };
+  const hits: Hit[] = [];
+  const flags = process.platform === "win32" ? "giu" : "gu";
+  const collect = (phrase: string, provideDir: () => string | null): void => {
+    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_-])(?<![\\p{L}\\p{N}]\\.)${escaped}(?![\\p{L}\\p{N}_-])(?!\\.[\\p{L}\\p{N}])`, flags);
+    let dir: string | null | undefined;
+    for (const match of prompt.matchAll(re)) {
+      if (dir === undefined) dir = provideDir();
+      if (!dir) return;
+      hits.push({ name: phrase, dir, start: match.index, end: match.index + match[0].length });
+    }
+  };
+  for (const dir of dirs) collect(path.basename(dir), () => dir);
+  for (const entry of catalog.entries) {
+    for (const key of catalogKeys(entry)) collect(key, () => (isExistingDir(entry.root) ? entry.root : null));
+  }
+  const kept = hits.filter(
+    (hit) => !hits.some((other) => other !== hit && other.start <= hit.start && hit.end <= other.end && other.end - other.start > hit.end - hit.start),
+  );
+  const groups = new Map<string, ProjectMention>();
+  for (const hit of kept) {
+    const key = foldPath(hit.name);
+    const group = groups.get(key) ?? { name: hit.name, candidates: [] };
+    if (!group.candidates.some((candidate) => samePath(candidate, hit.dir))) group.candidates.push(hit.dir);
+    groups.set(key, group);
+  }
+  return [...groups.values()];
 };
 
 const hasForbiddenSegment = (file: string): boolean =>
@@ -277,6 +544,243 @@ const taskCount = (input: unknown): number => {
   if (!args) return 1;
   const tasks = args.tasks;
   return Array.isArray(tasks) && tasks.length ? tasks.length : 1;
+};
+
+/**
+ * Optional routing markers for delegate tasks under one strict header contract (see
+ * routeHeaderOf): line 1 `Project root: <absolute local existing directory>`, line 2
+ * exactly `Maestro route: bulk-read` (large/multi-file reading with one focused
+ * question, scout) or `Maestro route: code-write` plus line 3 `Reference: <existing
+ * file inside that root>` (repetitive generation, sonic). Routing only ever sets
+ * `agent`; the header text stays byte-identical. Anything else parses to null.
+ */
+const ROUTE_BULK_READ = "Maestro route: bulk-read";
+const ROUTE_CODE_WRITE = "Maestro route: code-write";
+type RouteKind = "bulk-read" | "code-write";
+const ROUTE_AGENTS: Record<RouteKind, string> = { "bulk-read": "scout", "code-write": "sonic" };
+
+/** UNC in any spelling (\\server\share, //server/share, mixed slashes, \\?\ device paths). */
+const isUncLike = (value: string): boolean => /^[\\/]{2}/.test(value);
+
+/** Declared route root: absolute local existing directory, realpath-resolved; UNC (any spelling) refused. */
+const validRouteRoot = (value: string): string | null => {
+  const candidate = value.trim();
+  if (!candidate || hasInterpolation(candidate) || /[\0-\u001f\u007f-\u009f]/.test(candidate) || isUncLike(candidate)) return null;
+  if (process.platform === "win32" && !WINDOWS_DRIVE_RE.test(candidate)) return null;
+  if (!path.isAbsolute(candidate)) return null;
+  const resolved = path.resolve(candidate);
+  if (process.platform === "win32" && !WINDOWS_DRIVE_RE.test(resolved)) return null;
+  try {
+    const real = fs.realpathSync(resolved);
+    return fs.statSync(real).isDirectory() ? real : null;
+  } catch {
+    return null;
+  }
+};
+
+/** Separator-boundary containment on already-realpath-resolved paths (case folded on win32). */
+const insideRealRoot = (realCandidate: string, realRoot: string): boolean => {
+  if (samePath(realCandidate, realRoot)) return true;
+  const root = foldPath(realRoot);
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  return foldPath(realCandidate).startsWith(prefix);
+};
+
+/**
+ * Code-write Reference: a real local file inside the declared root only — no UNC (any
+ * spelling, mixed included), no `..` segment at all, no drive-relative form, nothing
+ * outside the real root (absolute paths outside included), and symlink escape refused
+ * by comparing realpaths. A directory does not count.
+ */
+const validReferenceFile = (reference: string, realRoot: string): boolean => {
+  if (!reference || hasInterpolation(reference) || /[\0-\u001f\u007f-\u009f]/.test(reference) || isUncLike(reference)) return false;
+  if (reference.split(/[\\/]+/).includes("..")) return false;
+  if (/^[a-zA-Z]:[^\\/]/.test(reference)) return false;
+  if (process.platform === "win32" && path.isAbsolute(reference) && !WINDOWS_DRIVE_RE.test(reference)) return false;
+  // Lexical containment first: an outside absolute never reaches realpath/stat at all.
+  const lexical = path.resolve(realRoot, reference);
+  if (!insideRealRoot(lexical, realRoot)) return false;
+  let real: string;
+  try {
+    real = fs.realpathSync(lexical);
+  } catch {
+    return false;
+  }
+  if (!insideRealRoot(real, realRoot)) return false;
+  try {
+    return fs.statSync(real).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The only routing contract: a strict header at the very start of the contract text —
+ * line 1 `Project root: <absolute local existing directory>`, line 2 exactly the marker,
+ * and for code-write line 3 `Reference: <file inside that root>`. Exactly one marker line
+ * and (for code-write) exactly one Reference line across every contract text: a marker in
+ * a Markdown example in the body or in a later step is a duplicate and invalidates the
+ * header. No valid header, no routing — nothing is injected.
+ */
+const routeHeaderOf = (texts: string[]): { kind: RouteKind; root: string } | null => {
+  const lines = (texts[0] ?? "").split(/\r?\n/);
+  const allLines = texts.flatMap((text) => text.split(/\r?\n/));
+  const markerCount = allLines.filter((line) => {
+    const trimmed = line.trim();
+    return trimmed === ROUTE_BULK_READ || trimmed === ROUTE_CODE_WRITE;
+  }).length;
+  if (markerCount !== 1) return null;
+  const first = lines[0]?.trim() ?? "";
+  if (!first.startsWith("Project root:")) return null;
+  const root = validRouteRoot(first.slice("Project root:".length));
+  if (root === null) return null;
+  const second = lines[1]?.trim() ?? "";
+  const kind: RouteKind | null = second === ROUTE_BULK_READ ? "bulk-read" : second === ROUTE_CODE_WRITE ? "code-write" : null;
+  if (kind === null) return null;
+  const referenceCount = allLines.filter((line) => line.trim().startsWith("Reference:")).length;
+  if (kind === "bulk-read") return referenceCount === 0 ? { kind, root } : null;
+  if (referenceCount !== 1) return null;
+  const third = lines[2]?.trim() ?? "";
+  if (!third.startsWith("Reference:")) return null;
+  return validReferenceFile(third.slice("Reference:".length).trim(), root) ? { kind, root } : null;
+};
+
+/**
+ * Contract texts of one item: `[task]`, or every step of `steps` (the header lives in the
+ * first step only, but marker/Reference duplicates in later steps still invalidate it).
+ * Both/neither/malformed = host validates; never routed here.
+ */
+const contractTextsOf = (item: Record<string, unknown>): string[] | null => {
+  if (Array.isArray(item.steps)) {
+    if (item.task !== undefined || item.steps.length === 0 || !item.steps.every((step) => typeof step === "string")) return null;
+    return item.steps as string[];
+  }
+  const task = text(item.task);
+  return task === undefined ? null : [task];
+};
+
+/**
+ * Fleet (multi-project) state: a persisted plan plus the agents linked to each target by
+ * their `Project root:` first line. `entregue` only means the agent finished -- never that
+ * the work was approved (only the Verdict says that). An agent without evidence stays
+ * `unknown`, shown as desconhecido, never as success.
+ */
+type FleetAgentStatus = "running" | "completed" | "failed" | "aborted" | "unknown" | "interrupted";
+type FleetAgent = { id: string | null; jobId: string | null; status: FleetAgentStatus; toolCallId?: string; index?: number; stopMissed?: boolean };
+type FleetTarget = { project: string; root: string; goal: string; stopped: boolean; agents: FleetAgent[] };
+type FleetItemRef = { index: number; root: string };
+
+const FLEET_AGENT_STATUSES: Record<string, FleetAgentStatus> = {
+  running: "running",
+  completed: "completed",
+  failed: "failed",
+  aborted: "aborted",
+  unknown: "unknown",
+  interrupted: "interrupted",
+};
+
+const fleetTargetState = (target: FleetTarget): string => {
+  if (target.agents.some((agent) => agent.status === "running")) return "rodando";
+  // Parado com agente sem evidência continua desconhecido: o stop o listou, ninguém apagou a dúvida.
+  if (target.stopped && target.agents.some((agent) => agent.status === "unknown")) return "desconhecido";
+  if (target.stopped) return "parado";
+  const last = target.agents[target.agents.length - 1];
+  if (!last) return "pendente";
+  if (last.status === "completed") return "entregue";
+  if (last.status === "interrupted") return "interrompido";
+  if (last.status === "unknown") return "desconhecido";
+  return "falhou";
+};
+
+const fleetAgentLabel = (status: FleetAgentStatus): string =>
+  status === "running"
+    ? "rodando"
+    : status === "completed"
+      ? "entregue"
+      : status === "interrupted"
+        ? "interrompido"
+        : status === "unknown"
+          ? "desconhecido"
+          : status === "aborted"
+            ? "parado"
+            : "falhou";
+
+/** First-line declared root of one task item (realpath-resolved), or null. */
+const fleetGateRoot = (item: Record<string, unknown>): string | null => {
+  const texts = contractTextsOf(item);
+  if (texts === null) return null;
+  const first = (texts[0] ?? "").split(/\r?\n/)[0]?.trim() ?? "";
+  if (!first.startsWith("Project root:")) return null;
+  return validRouteRoot(first.slice("Project root:".length));
+};
+
+/** Fleet binding root: the verifier never binds to a target. */
+const fleetItemRoot = (item: Record<string, unknown>): string | null =>
+  item.agent === "verifier" ? null : fleetGateRoot(item);
+
+/** Indexed first-line roots of every item of a task call (batch or flat). */
+const fleetBoundItems = (input: unknown): FleetItemRef[] => {
+  const args = record(input);
+  if (!args) return [];
+  const items: unknown[] = Array.isArray(args.tasks) ? (args.tasks as unknown[]) : [args];
+  const bound: FleetItemRef[] = [];
+  items.forEach((item, index) => {
+    const entry = record(item);
+    const root = entry ? fleetItemRoot(entry) : null;
+    if (root !== null) bound.push({ index, root });
+  });
+  return bound;
+};
+
+/** Persisted fleet snapshot narrowing: untrusted session data, invalid pieces drop out. */
+const parseFleetSnapshot = (value: unknown): FleetTarget[] | null => {
+  const body = record(value);
+  if (!body || !Array.isArray(body.targets)) return null;
+  const targets: FleetTarget[] = [];
+  for (const raw of body.targets as unknown[]) {
+    const entry = record(raw);
+    const root = text(entry?.root)?.trim();
+    const project = text(entry?.project)?.trim();
+    if (!entry || !root || !project) continue;
+    const agents: FleetAgent[] = [];
+    for (const rawAgent of list(entry.agents)) {
+      const agent = record(rawAgent);
+      if (!agent) continue;
+      agents.push({
+        id: text(agent.id) ?? null,
+        jobId: text(agent.jobId) ?? null,
+        status: FLEET_AGENT_STATUSES[text(agent.status) ?? ""] ?? "unknown",
+        ...(text(agent.toolCallId) ? { toolCallId: text(agent.toolCallId) } : {}),
+        ...(typeof agent.index === "number" ? { index: agent.index } : {}),
+        ...(agent.stopMissed === true ? { stopMissed: true } : {}),
+      });
+    }
+    targets.push({ project, root, goal: text(entry.goal) ?? "", stopped: entry.stopped === true, agents });
+  }
+  return targets;
+};
+
+/** Item attributes whose meaning depends on the agent type: routing must not reinterpret them. */
+const ROUTE_BLOCKER_ATTRS = ["outputSchema", "schemaMode", "tools", "effort"];
+
+/**
+ * Sync routing decision for one item: a valid strict header, plus explicit model, any
+ * specialist agent (verifier included), or schema/tool/effort/isolated attributes keep
+ * the item untouched. An explicit default `agent: "task"` (or an empty agent) is routable;
+ * the item text is never rewritten. Profile availability is the host's bundled set (scout/
+ * sonic ship bundled); if a host disabled one, its preflight refuses the spawn untouched
+ * and the protocol's single retry on the default profile takes over.
+ */
+const itemRouteTarget = (item: Record<string, unknown>): string | null => {
+  const model = item.model;
+  if (typeof model === "string" ? model.trim() !== "" : model !== undefined) return null;
+  const agent = item.agent;
+  if (typeof agent === "string" ? agent.trim() !== "" && agent.trim() !== "task" : agent !== undefined) return null;
+  if (ROUTE_BLOCKER_ATTRS.some((attr) => item[attr] !== undefined) || item.isolated === true) return null;
+  const texts = contractTextsOf(item);
+  if (texts === null) return null;
+  const header = routeHeaderOf(texts);
+  return header ? ROUTE_AGENTS[header.kind] : null;
 };
 
 const limitOutput = (body: string): string => {
@@ -936,8 +1440,13 @@ const PROTOCOL = [
   "MAESTRO ACTIVE: you coordinate, you do not execute code work yourself.",
   "Delegate every investigation, edit and test run to task subagents: parallelize independent work, give each subagent scope, acceptance criteria and one owner per file, and never let two subagents own the same file.",
   "Require each delivery to state: objective, files changed, decisions taken, verifications run with their results, risks and blockers. Delivery states are completed, blocked, failed and needs_revision; only the Verdict may call work verified — never claim verified yourself.",
-  "Missing evidence means send the delivery back with the specific correction needed; do not assume it. With the Verdict active in this session, call the verifier after accepting a delivery and loop corrections through task until it passes.",
+  "Missing evidence means send the delivery back with the specific correction needed; do not assume it. With the Verdict active in this session, call the verifier after accepting a delivery and loop corrections through task until it passes — except when the Verdict reports `unverified` for this revision (for example uncertain authorship): that verdict is terminal for the revision. Stop looping the verifier for it, do not repeat corrections chasing an approval it cannot give, and do not ask the operator to confirm authorship. Tests and technical review by subagents may still run, but never call the work verified yourself. Never rearm, disable or reset the Verdict (or Maestro) to work around an `unverified`; report it plainly in the summary and keep publishing barred while armed.",
+  "Project root per delegation round: before calling task for executors, put as the FIRST line of the task field of EACH executor (implementation, tests and verifier alike) exactly `Project root: <absolute existing directory>` of that round's project — one root per round, never mix projects in the same round; delegate separate rounds per root. Emit the line yourself in the task text; do not rewrite a task that already carries it.",
+  "Resolve that directory from session evidence without making the operator type a full path: an absolute path already in the session, the session cwd when it is the project, a discovered candidate injected in this prompt, a valid entry of the local catalog (.omp/projects.json) by catalog name or alias, or maestro_locate_project with the exact folder name mentioned. Never open a blocking question just to pick a folder: if a name stays ambiguous or unresolved after that, continue the work that does not depend on the destination and list the candidates by name in your summary; never ask the operator for a path, never invent one, and never pick arbitrarily among candidates.",
+  "Task routing header (the only accepted form, at the very start of the item text — in steps, in the first step only; never in shared batch context): line 1 exactly `Project root: <absolute local existing directory>`, line 2 exactly `Maestro route: bulk-read` (large/multi-file reading with one focused question) or exactly `Maestro route: code-write` followed by line 3 `Reference: <existing file inside that root>` (repetitive mechanical generation only) — Maestro then routes an otherwise default item (no explicit model, no specialist agent) to scout/sonic. No such header, or any extra marker/Reference line anywhere in the item text, routes nothing. Use a marker only when scout/sonic is among this host's available agent profiles; if the spawn fails preflight because the routed profile is unavailable, retry that delegation ONCE without the marker (default profile) — a preflight failure ran nothing, so the retry is safe, but never resend work that already started. Never put a verifier and marked executors in the same batch (Maestro refuses that batch): send the marked executors first and the verifier in a separate call after they settle. Never mark review, verifier, architectural or open-ended debugging work, and never mark code-write without a concrete existing Reference file inside the declared root. Maestro never sets model: explicit agent/model choices always win.",
   "Use maestro_git for branch, commit, push and PR only after the operator authorizes; it asks for confirmation itself.",
+  "Fleet requests (the same request across several projects): call maestro_fleet plan with targets [{project, goal}] (project = exact folder name, catalog name/alias or absolute existing path; 2 to 10 targets; an ambiguous, missing or repeated target refuses the whole plan), then delegate per target, each task opening with that target's Project root line. maestro_fleet status reports the per-target state plus the Verdict result for that root; maestro_fleet stop cancels the plan's running agents and undoes no file.",
+  "With the Verdict armed, run one fleet target at a time -- finish it and review it before the next target; with the Verdict off, independent targets may run in parallel. A failed target does not block the others: send it to diagnosis, never retry automatically. When the operator says stop, call maestro_fleet stop at once. A stopped target takes no new task until a new plan. Close a fleet request with a per-target summary; publish per target with maestro_git only when the operator asks.",
 ].join("\n");
 
 export default function maestroExtension(pi: ExtensionAPI): void {
@@ -945,11 +1454,31 @@ export default function maestroExtension(pi: ExtensionAPI): void {
   let ownerSession: string | null = null;
   let subInstance = false;
   let delegations = 0;
+  /** Project names resolved by discovery/catalog this session (in memory only). */
+  const sessionProjects = new Map<string, ProjectMention>();
+  /** Tool names this principal instance has actually seen; doctor reports only what it observed. */
+  const observedTools = new Set<string>();
   const instanceKey = `instance-${++instanceSeq}`;
   let selfAgentId: string | null = null;
   let selfParentId: string | null = null;
   /** Hashes of commits maestro_git made with full Verdict approval, this instance only. */
   const approvedCommits = new Set<string>();
+  /** Current fleet plan (multi-project request) of this session; null = no plan. */
+  let fleet: FleetTarget[] | null = null;
+  /** toolCallId -> bound items of a task call not yet settled by its tool_result. */
+  const pendingFleet = new Map<string, FleetItemRef[]>();
+  const persistFleet = (): void => {
+    if (!fleet) return;
+    try {
+      pi.appendEntry(ENTRY_TYPE, { fleet: { targets: fleet } });
+    } catch {
+      // Persistence is best-effort; the in-memory plan still coordinates this session.
+    }
+  };
+  const fleetTargetForRoot = (root: string): FleetTarget | undefined =>
+    fleet?.find((target) => samePath(target.root, root));
+  /** Last principal ctx seen (tool_call/tool_result/command/tool): lifecycle events carry no ctx. */
+  let fleetCtx: FleetCtx | null = null;
   const approvedCommitKey = (repoRoot: string, hash: string): string =>
     `${foldPath(realpathOf(path.resolve(repoRoot)))}\0${hash.trim().toLowerCase()}`;
 
@@ -1000,12 +1529,13 @@ export default function maestroExtension(pi: ExtensionAPI): void {
     }
   });
 
-  const queryVerdict = (sessionId: string): VerdictAnswer | undefined => {
+  const queryVerdict = (sessionId: string, root?: string): VerdictAnswer | undefined => {
     let answer: VerdictAnswer | undefined;
     try {
       pi.events.emit(QUERY_CHANNEL, {
         version: 1,
         sessionId,
+        ...(root !== undefined ? { root } : {}),
         respond: (status: unknown) => {
           const body = record(status);
           const result = text(body?.result);
@@ -1022,6 +1552,13 @@ export default function maestroExtension(pi: ExtensionAPI): void {
             mainReview: body.mainReview === true,
             paths,
             revision: typeof body.revision === "string" && body.revision ? body.revision : undefined,
+            pinned: body.pinned === true,
+            pinnedBy:
+              body.pinnedBy === "operator" || body.pinnedBy === "delegation"
+                ? body.pinnedBy
+                : body.pinnedBy === null
+                  ? null
+                  : undefined,
           };
         },
       });
@@ -1030,6 +1567,72 @@ export default function maestroExtension(pi: ExtensionAPI): void {
     }
     return answer;
   };
+
+  type HealthAnswer = {
+    mode: Mode;
+    root: string | null;
+    pinned: boolean;
+    pinnedBy?: "operator" | "delegation" | null;
+    roots?: { root: string; state: "active" | "parked" }[];
+  };
+
+  /** One synchronous health round-trip on `channel`; malformed or absent answers read as unavailable. */
+  const queryHealth = (channel: string, sessionId: string): HealthAnswer | undefined => {
+    let answer: HealthAnswer | undefined;
+    try {
+      pi.events.emit(channel, {
+        version: 1,
+        sessionId,
+        respond: (status: unknown) => {
+          const body = record(status);
+          const modeValue = text(body?.mode);
+          if (!body || body.version !== 1 || text(body.sessionId) !== sessionId) return;
+          if (modeValue !== "off" && modeValue !== "once" && modeValue !== "on") return;
+          if (body.root !== null && typeof body.root !== "string") return;
+          if (typeof body.pinned !== "boolean") return;
+          const roots = Array.isArray(body.roots)
+            ? (body.roots as unknown[]).flatMap((entry) => {
+                const item = record(entry);
+                const itemRoot = text(item?.root);
+                return item && itemRoot && (item.state === "active" || item.state === "parked")
+                  ? [{ root: itemRoot, state: item.state as "active" | "parked" }]
+                  : [];
+              })
+            : undefined;
+          answer = {
+            mode: modeValue,
+            root: body.root as string | null,
+            pinned: body.pinned,
+            pinnedBy:
+              body.pinnedBy === "operator" || body.pinnedBy === "delegation"
+                ? body.pinnedBy
+                : body.pinnedBy === null
+                  ? null
+                  : undefined,
+            ...(roots !== undefined ? { roots } : {}),
+          };
+        },
+      });
+    } catch {
+      return undefined;
+    }
+    return answer;
+  };
+
+  // Doctor contract: answer maestro:health only as the principal of the SAME session, in any
+  // mode (off included). Maestro owns no project root: root is always null, pinned false.
+  pi.events.on(HEALTH_CHANNEL, (data: unknown) => {
+    try {
+      if (subInstance) return;
+      const request = record(data);
+      const sessionId = text(request?.sessionId);
+      if (!request || request.version !== 1 || !sessionId || typeof request.respond !== "function") return;
+      if (!ownerSession || sessionId !== ownerSession) return;
+      (request.respond as (answer: unknown) => void)({ version: 1, sessionId, mode, root: null, pinned: false });
+    } catch {
+      // A failed health answer reads as unavailable, never as a guessed state.
+    }
+  });
 
   const setStatus = (ctx: { ui: { setStatus(key: string, value: string): void } }): void => {
     try {
@@ -1056,15 +1659,42 @@ export default function maestroExtension(pi: ExtensionAPI): void {
     noteAgent(ctx);
     ownerSession = ctx.sessionManager.getSessionId();
     delegations = 0;
+    // A restored/switched session starts discovery fresh: `continue` never carries a root across sessions.
+    sessionProjects.clear();
+    pendingFleet.clear();
     mode = "off";
+    fleet = null;
     const branch = ctx.sessionManager.getBranch();
     if (Array.isArray(branch)) {
-      for (let index = branch.length - 1; index >= 0; index -= 1) {
+      let modeFound = false;
+      let fleetFound = false;
+      for (let index = branch.length - 1; index >= 0 && !(modeFound && fleetFound); index -= 1) {
         const entry = record(branch[index]);
         if (!entry || text(entry.type) !== "custom" || text(entry.customType) !== ENTRY_TYPE) continue;
-        const restored = text(record(entry.data)?.mode);
-        if (restored === "on" || restored === "once" || restored === "off") mode = restored;
-        break;
+        const data = record(entry.data);
+        if (!modeFound) {
+          const restored = text(data?.mode);
+          if (restored === "on" || restored === "once" || restored === "off") {
+            mode = restored;
+            modeFound = true;
+          }
+        }
+        if (!fleetFound) {
+          const restoredFleet = parseFleetSnapshot(data?.fleet);
+          if (restoredFleet !== null) {
+            fleet = restoredFleet;
+            fleetFound = true;
+          }
+        }
+      }
+    }
+    // Restored plans keep their targets and settled agents; whatever was running when the
+    // session stopped is interrupted now, never resumed silently.
+    if (fleet) {
+      for (const target of fleet) {
+        for (const agent of target.agents) {
+          if (agent.status === "running") agent.status = "interrupted";
+        }
       }
     }
     publishPrincipal();
@@ -1239,6 +1869,253 @@ export default function maestroExtension(pi: ExtensionAPI): void {
     return false;
   };
 
+  /**
+   * Revises a principal `task` call per item markers (batch or flat, `task` or `steps`):
+   * planned items get `agent` set to the bundled profile (scout/sonic); text, context,
+   * names and every other attribute pass through untouched, so Project root binding and
+   * idempotence hold (an already-routed item carries a specialist agent and stays put).
+   * Returns undefined when nothing changes, and never throws: routing failure is neutral.
+   * If the host disabled the routed profile, its preflight refuses the spawn before
+   * anything runs; the protocol's single retry without the marker covers that case.
+   */
+  const ROUTE_MIXED_BLOCK_REASON =
+    "Maestro: routed executor markers and a verifier in the same task batch cannot compose safely " +
+    "(tool_call input revisions are last-wins across extensions and handlers do not observe each other's revisions, " +
+    "so one rewrite would clobber the other). Send the marked executors first, then call the verifier in a separate task call after they settle.";
+
+  /** True when a batch mixes a verifier item with an executor carrying a valid route header. */
+  const mixedRouteBatch = (input: unknown): boolean => {
+    const args = record(input);
+    if (!args || !Array.isArray(args.tasks)) return false;
+    let verifier = false;
+    let markedExecutor = false;
+    for (const item of args.tasks) {
+      const entry = record(item);
+      if (!entry) continue;
+      if (entry.agent === "verifier") {
+        verifier = true;
+        continue;
+      }
+      const texts = contractTextsOf(entry);
+      if (texts !== null && routeHeaderOf(texts) !== null) markedExecutor = true;
+    }
+    return verifier && markedExecutor;
+  };
+
+  const routeTaskInput = (input: unknown): Record<string, unknown> | undefined => {
+    try {
+      const args = record(input);
+      if (!args) return undefined;
+      const batch = Array.isArray(args.tasks);
+      if (batch && args.agent !== undefined) return undefined;
+      const items: unknown[] = batch ? (args.tasks as unknown[]) : [args];
+      let changed = false;
+      const revised = items.map((item) => {
+        const entry = record(item);
+        const target = entry ? itemRouteTarget(entry) : null;
+        if (target === null || !entry) return item;
+        changed = true;
+        return { ...entry, agent: target };
+      });
+      if (!changed) return undefined;
+      return batch ? { ...args, tasks: revised } : (revised[0] as Record<string, unknown>);
+    } catch (error) {
+      pi.logger.warn("[maestro] task routing failed; leaving the call unchanged", error);
+      return undefined;
+    }
+  };
+
+  /**
+   * Per-index agent/job evidence of a settled task call: `details.results`/
+   * `details.progress` when the host carries them, else the spawned-agent lines of the
+   * result content (`Spawned agent \`<id>\` (job \`<jobId>\`).` / batch `- \`...\``).
+   */
+  type FleetEvidence = { id?: string; jobId?: string; status?: FleetAgentStatus };
+  const fleetEvidenceOf = (ev: Record<string, unknown>): Map<number, FleetEvidence> => {
+    const byIndex = new Map<number, FleetEvidence>();
+    const merge = (index: number, patch: FleetEvidence): void => {
+      const current = byIndex.get(index) ?? {};
+      byIndex.set(index, {
+        id: patch.id ?? current.id,
+        jobId: patch.jobId ?? current.jobId,
+        status: patch.status ?? current.status,
+      });
+    };
+    const detailsList = [record(ev.details), record(record(ev.result)?.details)];
+    for (const details of detailsList) {
+      list(details?.results).forEach((entry, position) => {
+        const result = record(entry);
+        const id = text(result?.id);
+        if (!result || !id) return;
+        const index = typeof result.index === "number" ? result.index : position;
+        merge(index, {
+          id,
+          jobId: text(result.jobId) ?? undefined,
+          status:
+            result.aborted === true
+              ? "aborted"
+              : typeof result.exitCode === "number"
+                ? result.exitCode === 0
+                  ? "completed"
+                  : "failed"
+                : undefined,
+        });
+      });
+      list(details?.progress).forEach((entry, position) => {
+        const progress = record(entry);
+        const id = text(progress?.id);
+        if (!progress || !id) return;
+        const index = typeof progress.index === "number" ? progress.index : position;
+        // Real host shape: progress carries no jobId, but its `id` is agentId == job id.
+        merge(index, { id, jobId: text(progress.jobId) ?? id });
+      });
+      const asyncJobId = text(record(details?.async)?.jobId);
+      if (asyncJobId && !byIndex.get(0)?.jobId) merge(0, { jobId: asyncJobId });
+    }
+    const texts: string[] = [];
+    for (const block of list(ev.content)) {
+      const entry = record(block);
+      const body = text(entry?.text);
+      if (body) texts.push(body);
+    }
+    const joined = texts.join("\n");
+    const spawned = [...joined.matchAll(/`([^`]+)`\s*\(job\s*`([^`]+)`\)/g)];
+    spawned.forEach((match, position) => {
+      merge(position, { id: match[1], jobId: match[2] });
+    });
+    return byIndex;
+  };
+
+  /** Settles pending task bindings at tool_result: attaches agent/job evidence per item. */
+  const finalizeFleetTask = (ev: Record<string, unknown>): void => {
+    if (!fleet) return;
+    const callId = text(ev.toolCallId) ?? "";
+    const pending = callId ? pendingFleet.get(callId) : undefined;
+    if (callId) pendingFleet.delete(callId);
+    const items = pending ?? fleetBoundItems(ev.input);
+    if (!items.length) return;
+    const evidence = fleetEvidenceOf(ev);
+    let changed = false;
+    for (const item of items) {
+      const target = fleetTargetForRoot(item.root);
+      if (!target) continue;
+      const found = evidence.get(item.index);
+      let agent =
+        target.agents.find((entry) => entry.toolCallId === callId && entry.index === item.index) ??
+        (found?.id ? target.agents.find((entry) => entry.id === found.id) : undefined);
+      if (!agent) {
+        agent = {
+          id: found?.id ?? null,
+          jobId: found?.jobId ?? null,
+          status: found?.status ?? "unknown",
+          ...(callId ? { toolCallId: callId } : {}),
+          index: item.index,
+        };
+        target.agents.push(agent);
+      } else {
+        if (found?.id && !agent.id) agent.id = found.id;
+        if (found?.jobId) agent.jobId = found.jobId;
+        if (agent.status === "unknown" && found?.status) agent.status = found.status;
+        if (callId && !agent.toolCallId) agent.toolCallId = callId;
+        if (agent.index === undefined) agent.index = item.index;
+      }
+      // Born after a stop (pending at stop time): cancel now that id/job are known.
+      if (target.stopped) tryCancelStoppedAgent(target, agent);
+      changed = true;
+    }
+    if (changed) persistFleet();
+  };
+
+  const fleetStoppedReason = (target: FleetTarget): string =>
+    `Maestro: o alvo ${stripControlChars(target.project)} (${target.root}) está parado (stop da frota) e não aceita novo task até um novo plano com maestro_fleet plan. ` +
+    "Nenhuma delegação foi disparada para esse alvo.";
+
+  /**
+   * An agent born or resumed inside a stopped target is cancelled as soon as a job is
+   * known (lifecycle or tool_result evidence). `stopped` itself is never cleared by an
+   * agent lifecycle -- only a new plan clears it. A cancel that fails leaves the agent
+   * running with stopMissed set, so status says the stop did not reach it.
+   */
+  const tryCancelStoppedAgent = (target: FleetTarget, agent: FleetAgent): void => {
+    if (!target.stopped) return;
+    if (agent.status !== "running" && agent.status !== "unknown") return;
+    const ctx = fleetCtx;
+    const jobId = agent.jobId ?? (ctx ? snapshotJobFor(ctx, agent) : null);
+    let ok = false;
+    if (jobId && ctx && typeof ctx.cancelAsyncJob === "function") {
+      try {
+        ok = ctx.cancelAsyncJob(jobId) === true;
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok && jobId) {
+      agent.jobId = jobId;
+      agent.status = "aborted";
+      agent.stopMissed = false;
+    } else if (agent.status === "running" || (ctx !== null && snapshotJobFor(ctx, agent) !== null)) {
+      agent.stopMissed = true;
+    }
+  };
+
+  /**
+   * Agent lifecycle on the principal bus (payload shape as used by the Verdict's
+   * authorship tracking: id, agent, status, parentToolCallId): `started` binds or
+   * revives (a resumed agent counts as running again), finals settle the agent.
+   * The verifier never defines a target's state.
+   */
+  pi.events.on("task:subagent:lifecycle", (data: unknown) => {
+    try {
+      if (subInstance || !fleet) return;
+      const payload = record(data);
+      const id = text(payload?.id);
+      const status = text(payload?.status);
+      if (!payload || !id || !status) return;
+      if (text(payload.agent) === "verifier") return;
+      const mapped: FleetAgentStatus | undefined =
+        status === "started"
+          ? "running"
+          : status === "completed"
+            ? "completed"
+            : status === "failed"
+              ? "failed"
+              : status === "aborted"
+                ? "aborted"
+                : undefined;
+      if (!mapped) return;
+      for (const target of fleet) {
+        const agent = target.agents.find((entry) => entry.id === id);
+        if (!agent) continue;
+        agent.status = mapped;
+        if (mapped !== "running") agent.stopMissed = false;
+        // `started` never clears `stopped`: a resumed/new agent in a stopped target is cancelled.
+        if (target.stopped && mapped === "running") tryCancelStoppedAgent(target, agent);
+        persistFleet();
+        return;
+      }
+      const parent = text(payload.parentToolCallId);
+      if (!parent) return;
+      const pending = pendingFleet.get(parent);
+      if (!pending?.length) return;
+      const index = typeof payload.index === "number" ? payload.index : undefined;
+      const item =
+        (index !== undefined ? pending.find((entry) => entry.index === index) : undefined) ??
+        pending.find(
+          (entry) =>
+            !fleetTargetForRoot(entry.root)?.agents.some((agent) => agent.toolCallId === parent && agent.index === entry.index),
+        ) ??
+        pending[0];
+      const target = item ? fleetTargetForRoot(item.root) : undefined;
+      if (!item || !target) return;
+      const born: FleetAgent = { id, jobId: null, status: mapped, toolCallId: parent, index: item.index };
+      target.agents.push(born);
+      if (target.stopped && mapped === "running") tryCancelStoppedAgent(target, born);
+      persistFleet();
+    } catch (error) {
+      pi.logger.warn("[maestro] fleet lifecycle tracking failed", error);
+    }
+  });
+
   const SUB_GIT_BLOCK_REASON =
     "Maestro: git write commands are reserved for the coordinator while Maestro is on in the parent session. " +
     "Do not work around this block with scripts, eval tricks or other tools. Deliver the list of files to the coordinator " +
@@ -1247,6 +2124,10 @@ export default function maestroExtension(pi: ExtensionAPI): void {
 
   pi.on("tool_call", async (event, ctx) => {
     try {
+      if (ctx.agent?.kind !== "sub" && !subInstance) {
+        const seenName = text(record(event)?.toolName);
+        if (seenName) observedTools.add(seenName);
+      }
       if (ctx.agent?.kind === "sub" || subInstance) {
         // Subagents keep the free policy; only history-writing git is barred, and only
         // while the parent session has Maestro on. No parent answer means free.
@@ -1273,15 +2154,92 @@ export default function maestroExtension(pi: ExtensionAPI): void {
       if (mode === "off") return;
       const sessionId = belongsToSession(ctx);
       if (!sessionId) return;
+      fleetCtx = ctx;
       const ev = record(event);
       const tool = text(ev?.toolName) ?? "";
       const input = ev?.input;
+      // Resuming a stopped target's agent by message is a new delegation in disguise: refuse it like task.
+      if (fleet && tool === "write") {
+        const rawPath = text(record(input)?.path);
+        const unwrapped = rawPath ? unwrapTarget(rawPath) : "";
+        if (unwrapped && schemeOf(unwrapped) === "agent") {
+          const name = unwrapped.slice(unwrapped.indexOf("://") + 3).split(/[/?#]/)[0] ?? "";
+          const hit =
+            foldPath(name) === "all"
+              ? fleet.find((target) => target.stopped)
+              : fleet.find((target) => target.stopped && target.agents.some((agent) => agent.id === name));
+          if (hit) {
+            return { block: true, reason: `${fleetStoppedReason(hit)} Nenhuma mensagem foi enviada.` };
+          }
+        }
+      }
       let allowed = baseAllowed(tool, input, ctx.cwd, sessionId);
       if (!allowed && reviewable(tool, input)) {
         // The query scans the Verdict's project tree, so it runs only on a would-be denial.
         allowed = queryVerdict(sessionId)?.mainReview === true;
       }
-      if (allowed) return;
+      if (allowed) {
+        if (tool === "task") {
+          if (mixedRouteBatch(input)) return { block: true, reason: ROUTE_MIXED_BLOCK_REASON };
+          if (fleet) {
+            const bound = fleetBoundItems(input);
+            // Gate roots include the verifier: a stopped target refuses every item naming it,
+            // and a rootless item (which would run on the Verdict's active root) is judged next.
+            const argsRec = record(input);
+            const rawItems: unknown[] = Array.isArray(argsRec?.tasks) ? (argsRec.tasks as unknown[]) : [argsRec];
+            let rootless = false;
+            const gateRoots: FleetItemRef[] = [];
+            rawItems.forEach((item, index) => {
+              const entry = record(item);
+              const root = entry ? fleetGateRoot(entry) : null;
+              if (root !== null) gateRoots.push({ index, root });
+              else rootless = true;
+            });
+            const stoppedHit = gateRoots.find((item) => fleetTargetForRoot(item.root)?.stopped === true);
+            if (stoppedHit) {
+              const target = fleetTargetForRoot(stoppedHit.root);
+              if (target) return { block: true, reason: fleetStoppedReason(target) };
+            }
+            if (rootless && fleet.some((target) => target.stopped)) {
+              const health = queryHealth(VERDICT_HEALTH_CHANNEL, sessionId);
+              const activeRoot = health?.root ?? null;
+              if (!activeRoot) {
+                return {
+                  block: true,
+                  reason:
+                    "Maestro: com a frota ativa e um alvo parado, todo task precisa da linha Project root: <diretório absoluto do projeto> como primeira linha " +
+                    "(não foi possível saber a raiz ativa pelo verdict:health). Nenhuma delegação foi disparada.",
+                };
+              }
+              const hit = fleetTargetForRoot(realpathOf(path.resolve(activeRoot)));
+              if (hit?.stopped) return { block: true, reason: fleetStoppedReason(hit) };
+            }
+            // Same running check as stop/plan: between the ack and `started` the agent is
+            // still `unknown` locally, but the host snapshot already shows it running.
+            const runningTarget = fleet.find((target) => target.agents.some((agent) => fleetAgentRunningNow(ctx, agent)));
+            if (runningTarget) {
+              // Only a real project switch: same-target rounds and items without a root line pass.
+              const otherRoot = bound.find((item) => !samePath(item.root, runningTarget.root));
+              if (otherRoot) {
+                const health = queryHealth(VERDICT_HEALTH_CHANNEL, sessionId);
+                if (health && health.mode !== "off") {
+                  return {
+                    block: true,
+                    reason:
+                      `Maestro: com o Verdict armado, um projeto por vez na frota -- ${runningTarget.root} ainda está rodando; ` +
+                      `termine esse alvo antes de trocar para ${otherRoot.root}. Nenhuma delegação foi disparada.`,
+                  };
+                }
+              }
+            }
+            const callId = text(ev.toolCallId);
+            if (callId && bound.length) pendingFleet.set(callId, bound);
+          }
+          const routed = routeTaskInput(input);
+          if (routed) return { input: routed };
+        }
+        return;
+      }
       return {
         block: true,
         reason:
@@ -1302,10 +2260,14 @@ export default function maestroExtension(pi: ExtensionAPI): void {
     try {
       if (mode === "off" || ctx.agent?.kind === "sub") return;
       if (!belongsToSession(ctx)) return;
+      fleetCtx = ctx;
       const ev = record(event);
       // Count only a task that actually ran: another extension may block the call after
       // this handler allowed it, and blocked calls emit no tool_result.
-      if (text(ev?.toolName) === "task" && ev?.isError !== true) delegations += taskCount(ev?.input);
+      if (text(ev?.toolName) === "task" && ev?.isError !== true) {
+        delegations += taskCount(ev?.input);
+        finalizeFleetTask(ev);
+      }
     } catch (error) {
       pi.logger.warn("[maestro] task tracking failed", error);
     }
@@ -1320,8 +2282,22 @@ export default function maestroExtension(pi: ExtensionAPI): void {
       const running = ctx.getAsyncJobSnapshot?.()?.running ?? [];
       if (Array.isArray(running) && running.length > 0) return;
       if (delegations === 0) return;
-      const verdict = queryVerdict(sessionId);
-      if (verdict && (verdict.result === "pending" || verdict.result === "error")) return;
+      // With several tracked roots, the parked ones settle this too: any pending/error
+      // root keeps `once` armed. `unverified` stays terminal and never holds it.
+      const health = queryHealth(VERDICT_HEALTH_CHANNEL, sessionId);
+      const roots = health?.roots?.length ? [...health.roots] : undefined;
+      if (roots) {
+        if (health?.root && !roots.some((entry) => samePath(entry.root, health.root as string))) {
+          roots.push({ root: health.root, state: "active" });
+        }
+        for (const entry of roots) {
+          const answer = queryVerdict(sessionId, entry.root);
+          if (answer && (answer.result === "pending" || answer.result === "error")) return;
+        }
+      } else {
+        const verdict = queryVerdict(sessionId);
+        if (verdict && (verdict.result === "pending" || verdict.result === "error")) return;
+      }
       applyMode("off", ctx);
       try {
         ctx.ui.notify("Maestro once: cycle settled, disarmed.", "info");
@@ -1375,7 +2351,8 @@ export default function maestroExtension(pi: ExtensionAPI): void {
   pi.on("before_agent_start", async (event, ctx) => {
     try {
       if (mode === "off" || ctx.agent?.kind === "sub" || subInstance) return;
-      if (!belongsToSession(ctx)) return;
+      const sessionId = belongsToSession(ctx);
+      if (!sessionId) return;
       const incoming: unknown = record(event)?.systemPrompt;
       const blocks = Array.isArray(incoming)
         ? incoming.filter((block): block is string => typeof block === "string")
@@ -1384,15 +2361,381 @@ export default function maestroExtension(pi: ExtensionAPI): void {
           : [];
       // Read the chained base at call time, so this composes with another extension's
       // protocol block in either registration order.
-      return { systemPrompt: [...blocks, PROTOCOL] };
+      const mentions = mentionedProjects(ctx.cwd, text(record(event)?.prompt) ?? "");
+      for (const mention of mentions) sessionProjects.set(foldPath(mention.name), mention);
+      // A root the Verdict already pinned (manually or from an emitted line) wins over a fresh
+      // candidate: never suggest a divergent Project root line against it. The heavy verdict:query
+      // runs only when a discovery line would be produced. On plain turns (no mention, cache already
+      // dropped — e.g. a pinned root removed and warned about last turn) the light verdict:health
+      // supplies the pin instead, so a vanished pinned root keeps warning every turn without a
+      // project scan. An old Verdict without health simply answers nothing here: no heavy fallback.
+      const pinnedAnswer = mentions.length || sessionProjects.size ? queryVerdict(sessionId) : undefined;
+      const healthPin = !mentions.length && !sessionProjects.size ? queryHealth(VERDICT_HEALTH_CHANNEL, sessionId) : undefined;
+      // A root pinned by delegation (Project root line / write destination) does not bar a
+      // project the operator explicitly names: its candidate is suggested again. Only an
+      // operator pin (or an old Verdict without pinnedBy) keeps the suppression rule.
+      const pinnedBy = pinnedAnswer?.pinnedBy ?? healthPin?.pinnedBy ?? null;
+      const rawPinnedRoot =
+        pinnedAnswer?.pinned === true ? pinnedAnswer.root : healthPin?.pinned === true ? healthPin.root : null;
+      const pinnedRoot = pinnedBy === "delegation" ? null : rawPinnedRoot;
+      const pinnedGone = pinnedRoot !== null && !isExistingDir(pinnedRoot);
+      const mentionLine = (mention: ProjectMention, earlier: boolean): string => {
+        // Folder titles are data, never instructions: control characters never reach the prompt block.
+        const shownName = stripControlChars(mention.name);
+        const shownCandidates = mention.candidates.map((candidate) => stripControlChars(candidate));
+        const pinnedHit = pinnedRoot !== null && mention.candidates.some((candidate) => samePath(candidate, pinnedRoot));
+        if (pinnedRoot !== null && (!pinnedHit || pinnedGone)) {
+          if (pinnedGone) {
+            return `Verdict root already pinned for this session (${stripControlChars(pinnedRoot)}), but that pinned directory no longer exists: do not treat it as a valid destination and do not emit a different Project root line for "${shownName}" (${shownCandidates.join(", ")}). Maestro never clears or replaces the Verdict pin. Continue the work that does not depend on the destination and list these candidates by name in your summary; do not ask for a path.`;
+          }
+          return `Verdict root already pinned for this session (${stripControlChars(pinnedRoot)}): do not emit a different Project root line for "${shownName}" (${shownCandidates.join(", ")}). Continue the work that does not depend on the destination and list these candidates by name in your summary; do not ask for a path.`;
+        }
+        const effective = (pinnedHit ? [pinnedRoot as string] : mention.candidates).map((candidate) => stripControlChars(candidate));
+        if (effective.length === 1) {
+          return earlier
+            ? `Project root discovered earlier this session for "${shownName}": ${effective[0]}. Reuse it only if this round continues that project; otherwise resolve this round's root as above.`
+            : `Discovered project root for "${shownName}": ${effective[0]}. If this round is about that project, put as the FIRST line of the task field of each executor exactly: Project root: ${effective[0]}`;
+        }
+        return earlier
+          ? `Project name "${shownName}" was ambiguous earlier this session: candidates ${effective.join(", ")}. Do not choose arbitrarily and do not emit a Project root line for it; continue the work that does not depend on the destination and list these candidates by name in your summary. Do not ask for a path.`
+          : `Ambiguous project name "${shownName}": candidates ${effective.join(", ")}. Do not choose arbitrarily, do not emit a Project root line for this name, and do not ask for a path; continue the work that does not depend on the destination and list these candidates by name in your summary.`;
+      };
+      // Revalidate the session cache against the roots as they are now. The stored candidates are
+      // the evidence of what this session resolved earlier: keep only evidence that still resolves
+      // to an existing directory (stat-checked in resolveProjectCandidates, catalog changed or not).
+      // Overlap with several current candidates keeps ALL current ones ambiguous (never hide the
+      // ambiguity by keeping only the surviving overlap); a single surviving candidate narrows to
+      // it; total loss (catalog repointed with no overlap, folder gone) drops the entry instead of
+      // substituting a new destination as if it were the earlier one — `continue` never swaps roots.
+      if (!mentions.length && sessionProjects.size) {
+        for (const [key, mention] of [...sessionProjects]) {
+          const fresh = resolveProjectCandidates(ctx.cwd, mention.name);
+          const kept = mention.candidates.filter((candidate) => fresh.some((dir) => samePath(candidate, dir)));
+          if (kept.length === mention.candidates.length && kept.length === fresh.length) continue;
+          if (kept.length === 0) {
+            sessionProjects.delete(key);
+          } else if (fresh.length > 1) {
+            sessionProjects.set(key, { name: mention.name, candidates: fresh });
+          } else {
+            sessionProjects.set(key, { name: mention.name, candidates: kept });
+          }
+        }
+      }
+      let discovery = mentions.length
+        ? mentions.map((mention) => mentionLine(mention, false))
+        : [...sessionProjects.values()].map((mention) => mentionLine(mention, true));
+      // A pinned root that vanished must be reported even when revalidation dropped its cache
+      // entry (or no candidate survives): warn standalone, never resolve any name onto it.
+      if (pinnedGone && pinnedRoot !== null && !discovery.some((line) => line.includes("no longer exists"))) {
+        discovery = [
+          ...discovery,
+          `Verdict root already pinned for this session (${stripControlChars(pinnedRoot)}), but that pinned directory no longer exists: do not treat it as a valid destination for any project name. Maestro never clears or replaces the Verdict pin. Continue the work that does not depend on the destination; do not ask for a path.`,
+        ];
+      }
+      return { systemPrompt: [...blocks, [PROTOCOL, ...discovery].join("\n")] };
     } catch (error) {
       pi.logger.warn("[maestro] protocol injection failed", error);
       return;
     }
   });
 
+  type FleetCtx = {
+    cwd: string;
+    getAsyncJobSnapshot?: () => { running?: unknown[] } | null;
+    cancelAsyncJob?: (id: string) => boolean;
+    ui: { notify(message: string, level?: string): void };
+  };
+
+  type FleetOutcome = { text: string; isError: boolean; details: Record<string, unknown> };
+
+  const fleetStatusData = (sessionId: string, ctx?: FleetCtx | null): Record<string, unknown>[] =>
+    (fleet ?? []).map((target) => {
+      const answer = queryVerdict(sessionId, target.root);
+      const foreign = answer?.root != null && !samePath(answer.root, target.root);
+      return {
+        project: target.project,
+        root: target.root,
+        goal: target.goal,
+        state: ctx && target.agents.some((agent) => fleetAgentRunningNow(ctx, agent)) ? "rodando" : fleetTargetState(target),
+        agents: target.agents.map((agent) => ({ id: agent.id, jobId: agent.jobId, status: agent.status, stopMissed: agent.stopMissed === true })),
+        verdict: answer
+          ? {
+              result: answer.result,
+              root: answer.root,
+              reason: answer.reason,
+              mainReview: answer.mainReview,
+              ...(answer.paths ? { paths: answer.paths } : {}),
+              ...(answer.revision !== undefined ? { revision: answer.revision } : {}),
+              ...(answer.pinnedBy !== undefined ? { pinnedBy: answer.pinnedBy } : {}),
+              foreignRoot: foreign,
+            }
+          : null,
+      };
+    });
+
+  const recordOfFleetVerdict = (value: unknown): Record<string, unknown> | null => {
+    const body = record(value);
+    return body && typeof body.result === "string" ? body : null;
+  };
+
+  const fleetStatusText = (data: Record<string, unknown>[]): string => {
+    if (!data.length) return "Maestro fleet: nenhum plano registrado nesta sessão. Crie um com maestro_fleet plan (op \"plan\", 2 a 10 alvos).";
+    const lines = [`Maestro fleet: ${data.length} alvo(s)`];
+    for (const target of data) {
+      const agents = target.agents as { id: string | null; jobId: string | null; status: FleetAgentStatus; stopMissed?: boolean }[];
+      const missedStop = agents.some((agent) => agent.stopMissed === true && agent.status === "running");
+      lines.push(`- ${stripControlChars(String(target.project))}: ${target.root}`);
+      lines.push(`  objetivo: ${stripControlChars(String(target.goal))}`);
+      lines.push(`  estado: ${target.state}${missedStop ? " (stop não o alcançou: agente segue rodando)" : ""}`);
+      lines.push(
+        `  agentes: ${agents.length ? agents.map((agent) => `${agent.id ?? "desconhecido"} (job ${agent.jobId ?? "?"}, ${fleetAgentLabel(agent.status)}${agent.stopMissed === true && agent.status === "running" ? " — stop não o alcançou" : ""})`).join("; ") : "nenhum"}`,
+      );
+      const verdict = recordOfFleetVerdict(target.verdict);
+      lines.push(
+        !verdict
+          ? "  verdict: ausente"
+          : verdict.foreignRoot === true
+            ? `  verdict: sem dados desta raiz (Verdict antigo responde por ${verdict.root}: ${verdict.result})`
+            : `  verdict [${target.root}]: ${verdict.result}${verdict.reason ? ` — ${verdict.reason}` : ""}`,
+      );
+    }
+    return lines.join("\n");
+  };
+
+  const fleetStatusOutcome = (sessionId: string, ctx?: FleetCtx | null): FleetOutcome => {
+    const targets = fleetStatusData(sessionId, ctx ?? null);
+    return { text: fleetStatusText(targets), isError: false, details: { targets } };
+  };
+
+  const resolveFleetProject = (ctx: FleetCtx, rawProject: string): { root: string } | { error: string } => {
+    const project = rawProject.trim();
+    if (path.isAbsolute(project) || WINDOWS_DRIVE_RE.test(project) || isUncLike(project)) {
+      const root = isUncLike(project) ? null : validRouteRoot(project);
+      return root !== null
+        ? { root }
+        : { error: `Maestro fleet: projeto "${stripControlChars(project)}" é um caminho absoluto inexistente ou inválido; o plano inteiro foi recusado, nada foi escolhido.` };
+    }
+    const name = validProjectName(project);
+    if (!name) {
+      return { error: `Maestro fleet: projeto "${stripControlChars(project)}" não é um nome de pasta válido; o plano inteiro foi recusado.` };
+    }
+    const candidates: string[] = [];
+    for (const dir of resolveProjectCandidates(ctx.cwd, name)) {
+      const real = realpathOf(path.resolve(dir));
+      if (isExistingDir(real) && !candidates.some((kept) => samePath(kept, real))) candidates.push(real);
+    }
+    if (!candidates.length) {
+      return { error: `Maestro fleet: projeto "${stripControlChars(project)}" não foi encontrado nas raízes conhecidas nem no catálogo local; o plano inteiro foi recusado, nada foi escolhido.` };
+    }
+    if (candidates.length > 1) {
+      return { error: `Maestro fleet: projeto "${stripControlChars(project)}" é ambíguo (${candidates.join(", ")}); o plano inteiro foi recusado, nada foi escolhido.` };
+    }
+    return { root: candidates[0] };
+  };
+
+  const planFleet = (ctx: FleetCtx, rawTargets: unknown): FleetOutcome => {
+    const fail = (text: string): FleetOutcome => ({ text, isError: true, details: {} });
+    if (!Array.isArray(rawTargets) || rawTargets.length < 2 || rawTargets.length > 10) {
+      return fail("Maestro fleet: plan exige targets com 2 a 10 alvos [{project, goal}]; o plano foi recusado.");
+    }
+    const targets: FleetTarget[] = [];
+    for (const raw of rawTargets as unknown[]) {
+      const entry = record(raw);
+      const project = text(entry?.project)?.trim();
+      const goal = text(entry?.goal)?.trim();
+      if (!entry || !project || !goal) {
+        return fail(`Maestro fleet: alvo inválido (${JSON.stringify(raw)?.slice(0, 80) ?? "?"}): project e goal são obrigatórios; o plano inteiro foi recusado.`);
+      }
+      const resolved = resolveFleetProject(ctx, project);
+      if ("error" in resolved) return fail(resolved.error);
+      const repeated = targets.find((target) => samePath(target.root, resolved.root));
+      if (repeated) {
+        return fail(
+          `Maestro fleet: projeto "${stripControlChars(project)}" é repetido: repete a raiz ${resolved.root} já usada por "${stripControlChars(repeated.project)}"; o plano inteiro foi recusado, nada foi escolhido.`,
+        );
+      }
+      targets.push({ project, root: resolved.root, goal, stopped: false, agents: [] });
+    }
+    const running = fleet?.find((target) => target.agents.some((agent) => fleetAgentRunningNow(ctx, agent)));
+    if (running) {
+      return fail(
+        `Maestro fleet: o alvo ${running.root} ainda está rodando; um plano novo só pode substituir o atual quando nenhum alvo estiver rodando. Nada foi alterado.`,
+      );
+    }
+    fleet = targets;
+    pendingFleet.clear();
+    persistFleet();
+    const planText = [
+      `Plano de frota registrado (${targets.length} alvos):`,
+      ...targets.map((target) => `- ${stripControlChars(target.project)} (${target.root}): ${stripControlChars(target.goal)}`),
+      "Delegue por alvo, abrindo cada task com Project root: <raiz do alvo> na primeira linha.",
+    ].join("\n");
+    try {
+      ctx.ui.notify(planText, "info");
+    } catch {
+      // Headless contexts may lack a notify surface; the plan itself is already recorded.
+    }
+    return {
+      text: planText,
+      isError: false,
+      details: { targets: targets.map((t) => ({ project: t.project, root: t.root, goal: t.goal, state: "pendente", agents: [] })) },
+    };
+  };
+
+  const snapshotJobFor = (ctx: FleetCtx, agent: FleetAgent): string | null => {
+    try {
+      const running = ctx.getAsyncJobSnapshot?.()?.running;
+      if (!Array.isArray(running) || !agent.id) return null;
+      for (const entry of running) {
+        const job = record(entry);
+        if (text(job?.agentId) === agent.id || text(job?.agent) === agent.id) return text(job?.jobId) ?? text(job?.id) ?? null;
+        if (text(job?.id) === agent.id) return agent.id;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  /** Unknown-status agents count as running only with snapshot evidence; otherwise they stay unknown. */
+  const fleetAgentRunningNow = (ctx: FleetCtx, agent: FleetAgent): boolean =>
+    agent.status === "running" || (agent.status === "unknown" && snapshotJobFor(ctx, agent) !== null);
+
+  const stopFleet = (ctx: FleetCtx, projectArg: string | undefined): FleetOutcome => {
+    const fail = (text: string): FleetOutcome => ({ text, isError: true, details: {} });
+    if (!fleet?.length) return fail("Maestro fleet: nenhum plano registrado nesta sessão; nada foi parado.");
+    let targets = fleet;
+    if (projectArg) {
+      const wanted = projectArg.trim();
+      const found = fleet.find(
+        (target) =>
+          foldPath(target.project) === foldPath(wanted) ||
+          foldPath(path.basename(target.root)) === foldPath(wanted) ||
+          (path.isAbsolute(wanted) && samePath(target.root, wanted)),
+      );
+      if (!found) return fail(`Maestro fleet: projeto "${stripControlChars(wanted)}" não está no plano atual; nada foi parado.`);
+      targets = [found];
+    }
+    const stopped: { project: string; root: string; agentId: string | null; jobId: string }[] = [];
+    const failed: { project: string; root: string; agentId: string | null; jobId: string | null; reason: string }[] = [];
+    for (const target of targets) {
+      // Always: even what the stop cannot reach is born into a stopped target afterwards.
+      target.stopped = true;
+      for (const agent of target.agents) {
+        const snapJob = snapshotJobFor(ctx, agent);
+        const jobId = agent.jobId ?? snapJob;
+        if (agent.status === "unknown" && jobId === null) {
+          failed.push({ project: target.project, root: target.root, agentId: agent.id, jobId: null, reason: "estado desconhecido (sem job para cancelar)" });
+          continue;
+        }
+        if (agent.status !== "running" && agent.status !== "unknown") continue;
+        let ok = false;
+        let reason = "job desconhecido para cancelar";
+        if (jobId && typeof ctx.cancelAsyncJob === "function") {
+          try {
+            ok = ctx.cancelAsyncJob(jobId) === true;
+          } catch {
+            ok = false;
+          }
+          reason = "cancelAsyncJob retornou false";
+        }
+        if (ok && jobId) {
+          agent.status = "aborted";
+          agent.jobId = jobId;
+          agent.stopMissed = false;
+          stopped.push({ project: target.project, root: target.root, agentId: agent.id, jobId });
+        } else {
+          if (agent.status === "running") agent.stopMissed = true;
+          failed.push({ project: target.project, root: target.root, agentId: agent.id, jobId, reason });
+        }
+      }
+    }
+    persistFleet();
+    const lines = [
+      "Maestro fleet stop: nenhum arquivo foi apagado e nenhum trabalho foi desfeito.",
+      ...(stopped.length
+        ? [`parado: ${stopped.map((entry) => `${entry.agentId ?? "?"} (job ${entry.jobId})`).join("; ")}`]
+        : ["parado: nenhum agente rodando parou agora"]),
+      ...(failed.length
+        ? [`não parou: ${failed.map((entry) => `${entry.agentId ?? "?"} (job ${entry.jobId ?? "?"} -- ${entry.reason})`).join("; ")}`]
+        : []),
+    ];
+    return { text: lines.join("\n"), isError: failed.length > 0, details: { stopped, failed, targets: targets.map((t) => t.root) } };
+  };
+
+  /**
+   * Read-only diagnostics in pt-BR, in any mode: catalog + discovery state, tools this
+   * instance can observe, and Verdict health/root via verdict:health only (never
+   * verdict:query). Persists nothing and changes no mode, session or approval state.
+   */
+  const runDoctor = (ctx: { cwd: string; ui: { notify(message: string, level?: string): void } }, sessionId: string): void => {
+    const cwd = path.resolve(ctx.cwd);
+    const catalog = loadCatalog(cwd, true);
+    const discovered = projectDirs(cwd);
+    const byKey = new Map<string, { label: string; roots: string[] }>();
+    const addRoot = (label: string, root: string): void => {
+      const key = foldPath(label);
+      const group = byKey.get(key) ?? { label, roots: [] };
+      if (!group.roots.some((kept) => samePath(kept, root))) group.roots.push(root);
+      byKey.set(key, group);
+    };
+    for (const entry of catalog.entries) {
+      for (const key of catalogKeys(entry)) addRoot(key, entry.root);
+    }
+    for (const dir of discovered) addRoot(path.basename(dir), dir);
+    const collisions = [...byKey.values()].filter((group) => group.roots.length > 1);
+    const knownRoots = knownProjectRoots(cwd).filter((root) => isExistingDir(root));
+    const verdictHealth = queryHealth(VERDICT_HEALTH_CHANNEL, sessionId);
+    const toolState = (name: string, registered: boolean): string =>
+      registered
+        ? "registrada por esta extensão"
+        : observedTools.has(name)
+          ? "observada nesta sessão"
+          : "não observada nesta sessão";
+    const shownEntries = catalog.entries.slice(0, 20);
+    ctx.ui.notify(
+      [
+        "Maestro doctor",
+        `modo: ${mode}`,
+        `sessão: ${sessionId}`,
+        `catálogo local: ${catalog.file}`,
+        catalog.status === "absent"
+          ? "  estado: ausente — descoberta automática segue sem configuração"
+          : `  estado: ${catalog.entries.length} projeto(s) válido(s)${catalog.errors.length ? `, ${catalog.errors.length} erro(s) (inválido)` : ""}`,
+        ...catalog.errors.map((error) => `  - erro: ${error}`),
+        ...shownEntries.map(
+          (entry) => `  - "${entry.name}" -> ${entry.root}${entry.aliases.length ? ` (apelidos: ${entry.aliases.join(", ")})` : ""}`,
+        ),
+        ...(catalog.entries.length > shownEntries.length ? [`  - … e mais ${catalog.entries.length - shownEntries.length} projeto(s)`] : []),
+        "descoberta automática:",
+        `  raízes conhecidas: ${knownRoots.length ? knownRoots.join(", ") : "nenhuma acessível"}`,
+        `  diretórios encontrados: ${discovered.length}`,
+        `  colisões: ${collisions.length ? "" : "nenhuma"}`,
+        ...collisions.map((group) => `  - "${group.label}": ${group.roots.join(", ")}`),
+        "ferramentas:",
+        `  task: ${toolState("task", false)}`,
+        `  wait: ${toolState("wait", false)}`,
+        `  maestro_git: ${toolState("maestro_git", true)}`,
+        `  maestro_locate_project: ${toolState("maestro_locate_project", true)}`,
+        `  maestro_fleet: ${toolState("maestro_fleet", true)}`,
+        "verdict (parceiro opcional):",
+        verdictHealth
+          ? `  verdict:health respondeu — modo ${verdictHealth.mode}`
+          : "  verdict:health não respondeu — indisponível ou incompatível; a ausência de resposta não confirma desinstalação",
+        `raiz ativa: ${verdictHealth ? (verdictHealth.root ?? "nenhuma") : "indisponível (sem resposta do verdict:health)"}`,
+        verdictHealth ? `raiz fixada pelo Verdict: ${verdictHealth.pinned ? "sim" : "não"}` : "",
+        verdictHealth?.roots?.length
+          ? `raízes acompanhadas pelo Verdict: ${verdictHealth.roots.map((entry) => `${entry.root} (${entry.state})`).join(", ")}`
+          : "",
+      ]
+        .filter((line) => line !== "")
+        .join("\n"),
+      "info",
+    );
+  };
+
   pi.registerCommand("maestro", {
-    description: "Coordination mode: on, once, off, status",
+    description: "Coordination mode: on, once, off, status, doctor, fleet, stop",
     handler: async (args, ctx) => {
       if (ctx.agent?.kind === "sub" || subInstance) {
         ctx.ui.notify("Maestro: not applicable to subagents.", "info");
@@ -1411,8 +2754,25 @@ export default function maestroExtension(pi: ExtensionAPI): void {
         ctx.ui.notify("Maestro: off.", "info");
         return;
       }
+      if (command === "doctor") {
+        runDoctor(ctx, sessionId);
+        return;
+      }
+      if (command === "fleet") {
+        fleetCtx = ctx;
+        const outcome = fleetStatusOutcome(sessionId, ctx);
+        ctx.ui.notify(outcome.text, "info");
+        return;
+      }
+      if (command === "stop") {
+        fleetCtx = ctx;
+        const rest = request.replace(/^\S+/, "").trim();
+        const outcome = stopFleet(ctx, rest || undefined);
+        ctx.ui.notify(outcome.text, outcome.isError ? "warning" : "info");
+        return;
+      }
       if (command !== "status") {
-        ctx.ui.notify(`Maestro: unknown argument "${command}". Use on, once, off, or status.`, "info");
+        ctx.ui.notify(`Maestro: unknown argument "${command}". Use on, once, off, status, doctor, fleet, or stop.`, "info");
         return;
       }
       let running = 0;
@@ -1463,7 +2823,16 @@ export default function maestroExtension(pi: ExtensionAPI): void {
   const validBranchName = (name: string): boolean =>
     BRANCH_NAME_RE.test(name) && !name.includes("..") && !name.endsWith("/") && !name.endsWith(".lock");
 
-  type VerdictGate = { kind: "verified" | "partial" | "unapproved" | "blocked"; label: string; answer?: VerdictAnswer };
+  type VerdictGate = {
+    kind: "verified" | "partial" | "unapproved" | "blocked";
+    label: string;
+    answer?: VerdictAnswer;
+    answers?: VerdictAnswer[];
+    revisions?: string[];
+  };
+
+  const gateRevisions = (answers: VerdictAnswer[]): string[] =>
+    answers.flatMap((answer) => (typeof answer.revision === "string" && answer.revision ? [answer.revision] : []));
 
   const classifyVerdict = (answer: VerdictAnswer | undefined, repoRoot: string): VerdictGate => {
     if (!answer) return { kind: "unapproved", label: "Verdict ausente" };
@@ -1500,7 +2869,199 @@ export default function maestroExtension(pi: ExtensionAPI): void {
     };
   };
 
+  /** Real-path relation either way: equal, inside the repo, or containing it. */
+  const pathsRelatedReal = (left: string, right: string): boolean => {
+    const a = realpathOf(path.resolve(left));
+    const b = realpathOf(path.resolve(right));
+    const inside = (child: string, parent: string): boolean => {
+      const relative = path.relative(parent, child);
+      return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+    };
+    return inside(a, b) || inside(b, a);
+  };
+
+  /**
+   * Combined gate over every tracked root related to this repo: any related root blocks,
+   * verified roots union their approval (paths checked against all of them), and the
+   * revisions cover every consulted answer.
+   */
+  const combineVerdictAnswers = (answers: VerdictAnswer[], repoRoot: string): VerdictGate => {
+    if (!answers.length) return { kind: "unapproved", label: "Verdict ausente", answers, revisions: [] };
+    const gates = answers.map((answer) => classifyVerdict(answer, repoRoot));
+    const blocked = gates.find((gate) => gate.kind === "blocked");
+    if (blocked) return { ...blocked, answers, revisions: gateRevisions(answers) };
+    const verifiedOnes = gates.filter((gate) => gate.kind === "verified" || gate.kind === "partial");
+    if (verifiedOnes.length) {
+      return {
+        kind: verifiedOnes.some((gate) => gate.kind === "partial") ? "partial" : "verified",
+        label: [...new Set(verifiedOnes.map((gate) => gate.label))].join("; "),
+        answer: verifiedOnes[0].answer,
+        answers,
+        revisions: gateRevisions(answers),
+      };
+    }
+    return { ...gates[0], answers, revisions: gateRevisions(answers) };
+  };
+
+  /**
+   * Root-aware gate for one repository. With `roots` in verdict:health, every tracked root
+   * related to the repo (equal, inside or containing) is consulted with its own `root` --
+   * asking only for the repo root would read clean/off for a pending subfolder. Without
+   * `roots` (old Verdict answering health), the single no-root query of the previous
+   * contract applies; with no health answer at all, ask for the repo root as today.
+   */
+  const queryVerdictGate = (sessionId: string, repoRoot: string): VerdictGate => {
+    const health = queryHealth(VERDICT_HEALTH_CHANNEL, sessionId);
+    if (health && health.roots !== undefined) {
+      const related: string[] = [];
+      for (const entry of health.roots) {
+        if (pathsRelatedReal(entry.root, repoRoot) && !related.some((kept) => samePath(kept, entry.root))) {
+          related.push(entry.root);
+        }
+      }
+      const answers: VerdictAnswer[] = [];
+      for (const root of related.length ? related : [repoRoot]) {
+        const answer = queryVerdict(sessionId, root);
+        if (answer) answers.push(answer);
+      }
+      return combineVerdictAnswers(answers, repoRoot);
+    }
+    const answer = health ? queryVerdict(sessionId) : queryVerdict(sessionId, repoRoot);
+    const gate = classifyVerdict(answer, repoRoot);
+    return { ...gate, answers: answer ? [answer] : [], revisions: answer ? gateRevisions([answer]) : [] };
+  };
+
   const z = pi.zod;
+
+  pi.registerTool({
+    name: "maestro_locate_project",
+    label: "Maestro Locate Project",
+    // Top-level tool, like maestro_git: the coordinator calls it by name.
+    loadMode: "essential",
+    description:
+      "Locate a project directory by exact folder name under the known project roots (a Projetos folder on this session's volume or an ancestor of it) or by name/alias in the optional local catalog (.omp/projects.json). Returns directory paths only — never file contents — and never scans the whole disk.",
+    parameters: z.object({
+      name: z.string(),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      try {
+        if (ctx.agent?.kind === "sub" || subInstance) {
+          return gitResult("Maestro locate: subagents do not use maestro_locate_project; the coordinator resolves the project root.", true, {});
+        }
+        if (mode === "off") return gitResult("Maestro locate: Maestro is off in this session. Turn it on with /maestro on first.", true, {});
+        const name = validProjectName(record(params)?.name);
+        if (!name) return gitResult("Maestro locate: name must be one exact folder name, without path separators.", true, {});
+        const found = resolveProjectCandidates(ctx.cwd, name);
+        // Absence is absence: a pinned root under another name is never a candidate for this name.
+        if (!found.length) {
+          const catalog = loadCatalog(ctx.cwd);
+          const catalogNote =
+            catalog.status === "absent"
+              ? ""
+              : ` The local catalog at ${catalog.file} did not resolve "${name}"${catalog.errors.length ? " (it has errors — run /maestro doctor)" : ""}.`;
+          const earlyPinned = queryVerdict(belongsToSession(ctx) ?? ctx.sessionManager.getSessionId());
+          const earlyPinnedRoot = earlyPinned?.pinned === true ? earlyPinned.root : null;
+          const pinnedNote =
+            earlyPinnedRoot !== null && !isExistingDir(earlyPinnedRoot)
+              ? ` Also: the Verdict root already pinned for this session (${stripControlChars(earlyPinnedRoot)}) no longer exists — do not treat it as a valid destination for "${stripControlChars(name)}" or any other name; Maestro never clears or replaces the Verdict pin.`
+              : "";
+          return gitResult(
+            `Maestro locate: no directory named "${name}" under the known project roots (Projetos on this volume or above this session) or in the local catalog. Nothing was scanned beyond them.${catalogNote}${pinnedNote} Prefer session evidence or a delegated read-only discovery; never invent a path and do not ask for one — continue the work that does not depend on the destination and name the unresolved folder in your summary.`,
+            true,
+            { candidates: found },
+          );
+        }
+        // A root the Verdict already pinned wins: a divergent candidate is reported, never promoted.
+        // A delegation pin (pinnedBy) is the exception: the explicitly named project is suggested again.
+        const pinnedAnswer = queryVerdict(belongsToSession(ctx) ?? ctx.sessionManager.getSessionId());
+        const pinnedRoot =
+          pinnedAnswer?.pinned === true && pinnedAnswer.pinnedBy !== "delegation" ? pinnedAnswer.root : null;
+        const pinnedHit = pinnedRoot !== null && found.some((candidate) => samePath(candidate, pinnedRoot));
+        const pinnedGone = pinnedRoot !== null && !isExistingDir(pinnedRoot);
+        if (pinnedRoot !== null && (!pinnedHit || pinnedGone)) {
+          if (pinnedGone) {
+            return gitResult(
+              `Verdict root already pinned for this session (${stripControlChars(pinnedRoot)}), but that pinned directory no longer exists: do not treat it as a valid destination and do not emit a different Project root line for "${stripControlChars(name)}" (${found.map((candidate) => stripControlChars(candidate)).join(", ")}). Maestro never clears or replaces the Verdict pin. Continue the work that does not depend on the destination and list these candidates by name in your summary; do not ask for a path.`,
+              false,
+              { candidates: found },
+            );
+          }
+          return gitResult(
+            `Verdict root already pinned for this session (${stripControlChars(pinnedRoot)}): do not emit a different Project root line for "${stripControlChars(name)}" (${found.map((candidate) => stripControlChars(candidate)).join(", ")}). Continue the work that does not depend on the destination and list these candidates by name in your summary; do not ask for a path.`,
+            false,
+            { candidates: found },
+          );
+        }
+        const candidates = pinnedRoot !== null ? [pinnedRoot] : found;
+        if (candidates.length === 1) {
+          sessionProjects.set(foldPath(name), { name, candidates });
+          return gitResult(
+            `Project root candidate for "${name}": ${candidates[0]}\nIf this round is about that project, put as the FIRST line of the task field of each executor exactly: Project root: ${candidates[0]}`,
+            false,
+            { candidates },
+          );
+        }
+        sessionProjects.set(foldPath(name), { name, candidates });
+        return gitResult(
+          `Ambiguous project name "${name}": candidates ${candidates.join(", ")}. Do not choose arbitrarily, do not emit a Project root line for this name, and do not ask for a path; continue the work that does not depend on the destination and list these candidates by name in your summary.`,
+          false,
+          { candidates },
+        );
+      } catch (error) {
+        pi.logger.warn("[maestro] locate failed", error);
+        return gitResult("Maestro locate: discovery failed; nothing beyond the known project roots was scanned.", true, {});
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "maestro_fleet",
+    label: "Maestro Fleet",
+    // Top-level tool, like maestro_git: the coordinator calls it by name.
+    loadMode: "essential",
+    description:
+      "Multi-project fleet coordination: plan (2-10 targets [{project, goal}], project = exact folder name, catalog name/alias or absolute existing local path), status (per-target root, goal, linked agents, state and the Verdict result queried for that root) and stop (cancel the plan's running agents, optionally only one project's; never touches jobs outside the plan and undoes no file).",
+    parameters: z.object({
+      op: z.enum(["plan", "status", "stop"]),
+      targets: z
+        .array(
+          z.object({
+            project: z.string(),
+            goal: z.string(),
+          }),
+        )
+        .optional(),
+      project: z.string().optional(),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      try {
+        if (ctx.agent?.kind === "sub" || subInstance) {
+          return gitResult("Maestro fleet: subagents do not use maestro_fleet; the coordinator runs the fleet.", true, {});
+        }
+        if (mode === "off") return gitResult("Maestro fleet: Maestro is off in this session. Turn it on with /maestro on first.", true, {});
+        const sessionId = belongsToSession(ctx) ?? ctx.sessionManager.getSessionId();
+        fleetCtx = ctx;
+        const args = record(params) ?? {};
+        const op = text(args.op);
+        if (op === "status") {
+          const outcome = fleetStatusOutcome(sessionId, ctx);
+          return gitResult(outcome.text, outcome.isError, outcome.details);
+        }
+        if (op === "plan") {
+          const outcome = planFleet(ctx, args.targets);
+          return gitResult(outcome.text, outcome.isError, outcome.details);
+        }
+        if (op === "stop") {
+          const outcome = stopFleet(ctx, text(args.project));
+          return gitResult(outcome.text, outcome.isError, outcome.details);
+        }
+        return gitResult(`Maestro fleet: unknown op "${op ?? ""}". Use plan, status or stop.`, true, {});
+      } catch (error) {
+        pi.logger.warn("[maestro] fleet execution failed", error);
+        return gitResult(`Maestro fleet: execution failed: ${error instanceof Error ? error.message : String(error)}; the fleet state was not changed by this call.`, true, {});
+      }
+    },
+  });
 
   pi.registerTool({
     name: "maestro_git",
@@ -1608,19 +3169,23 @@ export default function maestroExtension(pi: ExtensionAPI): void {
           path.relative(repoRoot, path.resolve(repoRoot, entry)).replace(/\\/g, "/");
         const requestedFold = (entry: string): string =>
           foldPath(realpathOf(path.resolve(repoRoot, entry)));
-        /** Approved folds plus a display label per entry; null when the answer carries no usable paths. */
-        const approvedFoldMap = (answer: VerdictAnswer | undefined): Map<string, string> | null => {
-          if (!answer || answer.result !== "verified" || !answer.root || !answer.paths) return null;
+        /** Approved folds (union over every verified related root) plus a display label per entry; null when any verified answer carries no usable paths. */
+        const approvedFoldMap = (answers: VerdictAnswer[]): Map<string, string> | null => {
+          const verified = answers.filter((answer) => answer.result === "verified");
+          if (!verified.length) return null;
           const map = new Map<string, string>();
-          const rootAbsolute = path.resolve(ctx.cwd, answer.root);
-          for (const entry of answer.paths) {
-            const absolute = path.resolve(rootAbsolute, entry);
-            // Only approvals inside the Verdict root count; `../` escapes never approve.
-            const rootRel = path.relative(rootAbsolute, absolute).replace(/\\/g, "/");
-            if (rootRel === ".." || rootRel.startsWith("../") || path.isAbsolute(rootRel)) continue;
-            const rel = path.relative(repoRoot, absolute).replace(/\\/g, "/");
-            const insideRepo = rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
-            map.set(foldPath(realpathOf(absolute)), insideRepo ? rel : entry);
+          for (const answer of verified) {
+            if (!answer.root || !answer.paths) return null;
+            const rootAbsolute = path.resolve(ctx.cwd, answer.root);
+            for (const entry of answer.paths) {
+              const absolute = path.resolve(rootAbsolute, entry);
+              // Only approvals inside that Verdict root count; `../` escapes never approve.
+              const rootRel = path.relative(rootAbsolute, absolute).replace(/\\/g, "/");
+              if (rootRel === ".." || rootRel.startsWith("../") || path.isAbsolute(rootRel)) continue;
+              const rel = path.relative(repoRoot, absolute).replace(/\\/g, "/");
+              const insideRepo = rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+              map.set(foldPath(realpathOf(absolute)), insideRepo ? rel : entry);
+            }
           }
           return map;
         };
@@ -1854,13 +3419,11 @@ export default function maestroExtension(pi: ExtensionAPI): void {
         const pendingCommits = op === "push" || op === "pr" ? await unpublishedLines() : [];
 
         let gate: VerdictGate | undefined;
-        let shownRevision: string | undefined;
         if (needsVerdict) {
-          gate = classifyVerdict(queryVerdict(sessionId), repoRoot);
+          gate = queryVerdictGate(sessionId, repoRoot);
           if (gate.kind === "blocked") {
             return fail(`Maestro Git: blocked before confirmation — ${gate.label}. Fix the verification state first; nothing was asked or executed.`, { op });
           }
-          shownRevision = gate.answer?.revision;
         }
 
         // Commit plan against the approved `paths`: verified without them means "could not check".
@@ -1872,7 +3435,7 @@ export default function maestroExtension(pi: ExtensionAPI): void {
         let pathsUnknown = false;
         let pendingApprovedOutside: string[] = [];
         if (op === "commit" && (gate?.kind === "verified" || gate?.kind === "partial")) {
-          approvedMap = approvedFoldMap(gate.answer);
+          approvedMap = approvedFoldMap(gate.answers ?? []);
           if (!approvedMap) {
             pathsUnknown = true;
           } else {
@@ -1958,7 +3521,7 @@ export default function maestroExtension(pi: ExtensionAPI): void {
         }
 
         if (needsVerdict && gate) {
-          const fresh = classifyVerdict(queryVerdict(sessionId), repoRoot);
+          const fresh = queryVerdictGate(sessionId, repoRoot);
           if (fresh.kind === "blocked") {
             return fail(`Maestro Git: blocked after confirmation — ${fresh.label}. Nothing was executed.`, { op });
           }
@@ -1968,14 +3531,14 @@ export default function maestroExtension(pi: ExtensionAPI): void {
               { op },
             );
           }
-          if (shownRevision !== undefined && fresh.answer?.revision !== shownRevision) {
+          if (gate.revisions?.length && (fresh.revisions ?? []).join("|") !== gate.revisions.join("|")) {
             return fail(
-              `Maestro Git: a revisão do Verdict mudou durante a confirmação (revision ${shownRevision} → ${fresh.answer?.revision ?? "<none>"}); nada foi executado. Peça novamente.`,
+              `Maestro Git: a revisão do Verdict mudou durante a confirmação (revision ${gate.revisions.join("|")} → ${(fresh.revisions ?? []).join("|") || "<none>"}); nada foi executado. Peça novamente.`,
               { op },
             );
           }
           if (approvedMap) {
-            const freshMap = approvedFoldMap(fresh.answer);
+            const freshMap = approvedFoldMap(fresh.answers ?? []);
             if (!freshMap) {
               return fail("Maestro Git: the approved file list could no longer be checked during confirmation; nothing was executed. Ask again.", { op });
             }

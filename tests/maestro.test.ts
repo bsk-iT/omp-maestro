@@ -54,6 +54,36 @@ function makeVault(): string {
   return dir;
 }
 
+/** Two nested known `Projetos` roots (both ancestors of the vault) under one temp base. */
+function makeProjectsFixture() {
+  const base = tempDir("maestro-projects-");
+  const rootA = path.join(base, "Projetos");
+  const rootB = path.join(rootA, "inner-zx1", "Projetos");
+  const alpha = path.join(rootA, "proj-alpha-zx1");
+  const sharedA = path.join(rootA, "proj-shared-zx1");
+  const sharedB = path.join(rootB, "proj-shared-zx1");
+  const meu = path.join(rootA, "Meu");
+  const meuProjeto = path.join(rootA, "Meu projeto");
+  const app = path.join(rootA, "app");
+  for (const dir of [alpha, sharedA, sharedB, meu, meuProjeto, app]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(alpha, "secret.txt"), "codigo-secreto-zx1", "utf8");
+  const vault = path.join(rootB, "vault-zx1");
+  fs.mkdirSync(path.join(vault, ".obsidian"), { recursive: true });
+  return { alpha, sharedA, sharedB, meu, meuProjeto, app, rootB, vault };
+}
+
+let catalogWriteSeq = 0;
+/** Writes `<cwd>/.omp/projects.json` and bumps mtime so same-tick rewrites never hit a stale cache. */
+function writeCatalog(cwd: string, data: unknown): string {
+  const dir = path.join(cwd, ".omp");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "projects.json");
+  fs.writeFileSync(file, typeof data === "string" ? data : JSON.stringify(data), "utf8");
+  const stamp = new Date(Date.now() + 2000 + ++catalogWriteSeq * 1000);
+  fs.utimesSync(file, stamp, stamp);
+  return file;
+}
+
 /** A scratch dir outside the system temp: the subagent barrier exempts system-temp repos. */
 function nonTempDir(): string {
   const dir = fs.mkdtempSync(path.join(process.cwd(), ".maestro-test-"));
@@ -67,6 +97,9 @@ type HarnessOpts = {
   bus?: Map<string, Set<(data: unknown) => void>>;
   branch?: { type: string; customType: string; data: unknown }[];
   hasUI?: boolean;
+  /** tool_call input delivery model: true (default) each handler sees the prior revision;
+   *  false every handler sees the original input and the last returned revision wins (host). */
+  chainToolCallInput?: boolean;
 };
 
 function harness(opts: HarnessOpts = {}) {
@@ -87,8 +120,13 @@ function harness(opts: HarnessOpts = {}) {
   let selectHook: (() => void) | null = null;
   const selectCalls: { title: string; options: { label: string; description?: string }[] }[] = [];
   let ghResult: ExecResult = { stdout: "https://example.invalid/pr/1\n", stderr: "", code: 0 };
+  const cancelCalls: string[] = [];
+  const cancelResults = new Map<string, boolean>();
+  let cancelDefault = true;
   let verdictResponder: ((payload: Record<string, unknown>) => Record<string, unknown> | null) | null = null;
   let responderRegistered = false;
+  const healthResponders = new Map<string, (payload: Record<string, unknown>) => Record<string, unknown> | null>();
+  const healthChannelsRegistered = new Set<string>();
   let callSeq = 0;
 
   const bus = opts.bus ?? new Map<string, Set<(data: unknown) => void>>();
@@ -169,6 +207,10 @@ function harness(opts: HarnessOpts = {}) {
     },
     sessionManager: { getSessionId: () => over.sessionId ?? sessionId, getBranch: () => entries },
     getAsyncJobSnapshot: () => ({ running: runningJobs, recent: [], delivery: {} }),
+    cancelAsyncJob: (id: string) => {
+      cancelCalls.push(id);
+      return cancelResults.get(id) ?? cancelDefault;
+    },
     models: {
       current: () => "test/openai",
       resolve: (spec: string) => (spec === "@verifier" ? "anthropic/claude-opus-5" : spec),
@@ -208,6 +250,14 @@ function harness(opts: HarnessOpts = {}) {
     setRunningJobs: (jobs: unknown[]) => {
       runningJobs = jobs;
     },
+    cancelCalls,
+    setCancelResult: (id: string, value: boolean) => {
+      cancelResults.set(id, value);
+    },
+    setCancelDefault: (value: boolean) => {
+      cancelDefault = value;
+    },
+    lifecycle: (payload: unknown) => busEmit("task:subagent:lifecycle", payload),
     setConfirmAnswer: (value: boolean) => {
       confirmAnswer = value;
     },
@@ -237,9 +287,34 @@ function harness(opts: HarnessOpts = {}) {
         bus.set("verdict:query", listeners);
       }
     },
-    queryBus: (sid: string): unknown[] => {
+    queryBus: (sid: string, root?: string): unknown[] => {
       const responses: unknown[] = [];
-      busEmit("verdict:query", { version: 1, sessionId: sid, respond: (status: unknown) => responses.push(status) });
+      busEmit("verdict:query", {
+        version: 1,
+        sessionId: sid,
+        ...(root !== undefined ? { root } : {}),
+        respond: (status: unknown) => responses.push(status),
+      });
+      return responses;
+    },
+    setHealthResponder: (channel: string, fn: (payload: Record<string, unknown>) => Record<string, unknown> | null) => {
+      healthResponders.set(channel, fn);
+      if (!healthChannelsRegistered.has(channel)) {
+        healthChannelsRegistered.add(channel);
+        const listeners = bus.get(channel) ?? new Set<(data: unknown) => void>();
+        listeners.add((data) => {
+          const payload = recordOf(data);
+          const responder = healthResponders.get(channel);
+          if (!payload || payload.version !== 1 || typeof payload.respond !== "function" || !responder) return;
+          const response = responder(payload);
+          if (response) (payload.respond as (status: unknown) => void)(response);
+        });
+        bus.set(channel, listeners);
+      }
+    },
+    healthBus: (channel: string, sid: string): unknown[] => {
+      const responses: unknown[] = [];
+      busEmit(channel, { version: 1, sessionId: sid, respond: (status: unknown) => responses.push(status) });
       return responses;
     },
     start: (ctx: unknown = defaultCtx) => emit("session_start", {}, ctx),
@@ -252,22 +327,83 @@ function harness(opts: HarnessOpts = {}) {
       toolName: string,
       input: unknown,
       over: { ctx?: unknown; id?: string; parentToolCallId?: string } = {},
-    ): Promise<{ blocked: boolean; id: string; reason: string }> => {
+    ): Promise<{ blocked: boolean; id: string; reason: string; input: unknown }> => {
       const id = over.id ?? `call-${++callSeq}`;
       const event: Record<string, unknown> = { toolName, input, toolCallId: id };
       if (over.parentToolCallId) event.parentToolCallId = over.parentToolCallId;
-      const results = await emit("tool_call", event, over.ctx ?? defaultCtx);
+      // Two delivery models: chained (each handler sees the prior revision) or the host's
+      // (every handler sees the original input, last returned revision wins). First block
+      // short-circuits in both, like the host.
+      const chained = opts.chainToolCallInput !== false;
+      const originalInput = input;
+      const results: unknown[] = [];
+      let lastRevision: unknown;
+      for (const handler of handlers.get("tool_call") ?? []) {
+        event.input = chained ? event.input : originalInput;
+        const result = await handler(event, over.ctx ?? defaultCtx);
+        results.push(result);
+        const body = recordOf(result);
+        if (body?.block === true) break;
+        const revised = body?.input;
+        if (revised !== null && typeof revised === "object") {
+          lastRevision = revised;
+          if (chained) event.input = revised;
+        }
+      }
       const blockedResult = results.map(recordOf).find((result) => result?.block === true);
-      return { blocked: Boolean(blockedResult), id, reason: typeof blockedResult?.reason === "string" ? blockedResult.reason : "" };
+      return {
+        blocked: Boolean(blockedResult),
+        id,
+        reason: typeof blockedResult?.reason === "string" ? blockedResult.reason : "",
+        input: chained ? event.input : (lastRevision ?? originalInput),
+      };
     },
     toolResult: async (toolName: string, id: string, ctx: unknown = defaultCtx, isError = false) => {
       await emit("tool_result", { toolName, input: {}, toolCallId: id, isError }, ctx);
+    },
+    toolResultFleet: async (
+      toolName: string,
+      id: string,
+      result: { input?: unknown; content?: unknown; details?: unknown; isError?: boolean },
+      ctx: unknown = defaultCtx,
+    ) => {
+      await emit(
+        "tool_result",
+        { toolName, input: result.input ?? {}, toolCallId: id, content: result.content, details: result.details, isError: result.isError === true },
+        ctx,
+      );
+    },
+    fleetTool: async (
+      params: unknown,
+      ctx: unknown = defaultCtx,
+    ): Promise<{ text: string; isError: boolean; details: Record<string, unknown> }> => {
+      const tool = tools.get("maestro_fleet")!;
+      const body = recordOf(await tool.execute("fleet-call", params, undefined, undefined, ctx));
+      const first = Array.isArray(body?.content) ? recordOf(body.content[0]) : undefined;
+      return {
+        text: typeof first?.text === "string" ? first.text : "",
+        isError: body?.isError === true,
+        details: recordOf(body?.details) ?? {},
+      };
     },
     gitTool: async (params: unknown, ctx: unknown = defaultCtx): Promise<{ text: string; isError: boolean }> => {
       const tool = tools.get("maestro_git")!;
       const body = recordOf(await tool.execute("git-call", params, undefined, undefined, ctx));
       const first = Array.isArray(body?.content) ? recordOf(body.content[0]) : undefined;
       return { text: typeof first?.text === "string" ? first.text : "", isError: body?.isError === true };
+    },
+    locateTool: async (
+      params: unknown,
+      ctx: unknown = defaultCtx,
+    ): Promise<{ text: string; isError: boolean; candidates: unknown }> => {
+      const tool = tools.get("maestro_locate_project")!;
+      const body = recordOf(await tool.execute("locate-call", params, undefined, undefined, ctx));
+      const first = Array.isArray(body?.content) ? recordOf(body.content[0]) : undefined;
+      return {
+        text: typeof first?.text === "string" ? first.text : "",
+        isError: body?.isError === true,
+        candidates: recordOf(body?.details)?.candidates,
+      };
     },
     /** Arms maestro and clears accumulated notices so status assertions read one command. */
     arm: async (mode: "on" | "once") => {
@@ -288,7 +424,7 @@ async function armedHarness(opts: HarnessOpts = {}) {
 describe("maestro policy (main agent)", () => {
   test("free coordination tools always pass", async () => {
     const h = await armedHarness();
-    for (const tool of ["task", "wait", "ask", "todo", "context_notes", "recall", "retain", "reflect", "web_search", "maestro_git"]) {
+    for (const tool of ["task", "wait", "ask", "todo", "context_notes", "recall", "retain", "reflect", "web_search", "maestro_git", "maestro_locate_project"]) {
       expect((await h.toolCall(tool, {})).blocked, tool).toBe(false);
     }
   });
@@ -298,6 +434,7 @@ describe("maestro policy (main agent)", () => {
     maestroExtension(h.pi);
     const def = recordOf(h.tools.get("maestro_git"));
     expect(def?.loadMode).toBe("essential");
+    expect(recordOf(h.tools.get("maestro_locate_project"))?.loadMode).toBe("essential");
   });
 
   test("bash tool-command form is blocked; the direct maestro_git call reaches execute and confirmation", async () => {
@@ -580,11 +717,582 @@ describe("maestro sessions and modes", () => {
     expect(prompt[0]).toBe("BASE");
     expect(prompt.join("\n")).toContain("MAESTRO ACTIVE");
     expect(prompt.join("\n")).toContain("task");
+    expect(prompt.join("\n")).toContain("terminal for the revision");
+    expect(prompt.join("\n")).toContain("do not ask the operator to confirm authorship");
+    expect(prompt.join("\n")).toContain("Never rearm, disable or reset");
     const off = harness();
     maestroExtension(off.pi);
     await off.start();
     const offResults = await off.emit("before_agent_start", { prompt: "hi", systemPrompt: ["BASE"] });
     expect(offResults[0]).toBeUndefined();
+  });
+
+  test("project discovery injects the unique candidate named in the prompt, without code contents", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const results = await h.emit("before_agent_start", { prompt: "continue o proj-alpha-zx1", systemPrompt: ["BASE"] });
+    const promptValue = recordOf(results[0])?.systemPrompt;
+    const joined = Array.isArray(promptValue) ? promptValue.filter((block): block is string => typeof block === "string").join("\n") : "";
+    expect(joined).toContain("FIRST line of the task field of EACH executor");
+    expect(joined).toContain(`Project root: ${fx.alpha}`);
+    expect(joined).not.toContain("codigo-secreto-zx1");
+    expect(joined).not.toContain("secret.txt");
+  });
+
+  test("ambiguous project name injects every candidate and forbids choosing one", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const results = await h.emit("before_agent_start", { prompt: "mexe no proj-shared-zx1", systemPrompt: ["BASE"] });
+    const promptValue = recordOf(results[0])?.systemPrompt;
+    const joined = Array.isArray(promptValue) ? promptValue.filter((block): block is string => typeof block === "string").join("\n") : "";
+    expect(joined).toContain(`Ambiguous project name "proj-shared-zx1"`);
+    expect(joined).toContain(fx.sharedA);
+    expect(joined).toContain(fx.sharedB);
+    expect(joined.toLowerCase()).toContain("do not choose arbitrarily");
+    expect(joined).not.toContain(`Project root: ${fx.sharedA}`);
+    expect(joined.toLowerCase()).not.toContain("ask the operator to choose");
+    expect(joined).toContain("list these candidates by name in your summary");
+  });
+
+  test("mentions match whole phrases: spaces, punctuation and longest name win", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const joinedFor = async (prompt: string): Promise<string> => {
+      const results = await h.emit("before_agent_start", { prompt, systemPrompt: ["BASE"] });
+      const promptValue = recordOf(results[0])?.systemPrompt;
+      return Array.isArray(promptValue) ? promptValue.filter((block): block is string => typeof block === "string").join("\n") : "";
+    };
+    const long = await joinedFor("continue o Meu projeto");
+    expect(long).toContain(`Project root: ${fx.meuProjeto}`);
+    expect(long).not.toContain(`Discovered project root for "Meu":`);
+    const short = await joinedFor("continue o Meu");
+    expect(short).toContain(`Discovered project root for "Meu":`);
+    const punctuated = await joinedFor(`continue "proj-alpha-zx1".`);
+    expect(punctuated).toContain(`Project root: ${fx.alpha}`);
+    const numericSuffix = await joinedFor("continue app.2");
+    expect(numericSuffix).not.toContain(`Discovered project root for "app":`);
+    const sentenceDot = await joinedFor("continue app.");
+    expect(sentenceDot).toContain(`Discovered project root for "app":`);
+  });
+
+  test("cached continue revalidates against the roots as they are now", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const joinedFor = async (prompt: string): Promise<string> => {
+      const results = await h.emit("before_agent_start", { prompt, systemPrompt: ["BASE"] });
+      const promptValue = recordOf(results[0])?.systemPrompt;
+      return Array.isArray(promptValue) ? promptValue.filter((block): block is string => typeof block === "string").join("\n") : "";
+    };
+    await joinedFor("continue o proj-alpha-zx1");
+    fs.rmSync(fx.alpha, { recursive: true, force: true });
+    const removed = await joinedFor("continue");
+    expect(removed).not.toContain(fx.alpha);
+    expect(removed).not.toContain(`for "proj-alpha-zx1"`);
+    fs.mkdirSync(fx.alpha, { recursive: true });
+    await joinedFor("continue o proj-alpha-zx1");
+    const dup = path.join(fx.rootB, "proj-alpha-zx1");
+    fs.mkdirSync(dup, { recursive: true });
+    const duplicated = await joinedFor("continue");
+    expect(duplicated).toContain("was ambiguous earlier this session");
+    expect(duplicated).toContain(fx.alpha);
+    expect(duplicated).toContain(dup);
+  });
+
+  test("session restore clears discovered projects: bare continue never leaks across sessions", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await h.emit("before_agent_start", { prompt: "continue o proj-alpha-zx1", systemPrompt: ["BASE"] });
+    await h.emit("session_switch", {});
+    const results = await h.emit("before_agent_start", { prompt: "continue", systemPrompt: ["BASE"] });
+    const promptValue = recordOf(results[0])?.systemPrompt;
+    const joined = Array.isArray(promptValue) ? promptValue.filter((block): block is string => typeof block === "string").join("\n") : "";
+    expect(joined).not.toContain("discovered earlier this session");
+    expect(joined).not.toContain(fx.alpha);
+  });
+
+  test("a Verdict-pinned root is never replaced by a divergent discovered candidate", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    h.setVerdictResponder((payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: fx.alpha,
+      pinned: true,
+      result: "clean",
+      reason: "stub pinned",
+      mainReview: false,
+    }));
+    const results = await h.emit("before_agent_start", { prompt: "continue o Meu projeto", systemPrompt: ["BASE"] });
+    const promptValue = recordOf(results[0])?.systemPrompt;
+    const joined = Array.isArray(promptValue) ? promptValue.filter((block): block is string => typeof block === "string").join("\n") : "";
+    expect(joined).toContain("already pinned");
+    expect(joined).toContain(fx.alpha);
+    expect(joined).not.toContain(`Project root: ${fx.meuProjeto}`);
+    const located = await h.locateTool({ name: "Meu projeto" });
+    expect(located.isError).toBe(false);
+    expect(located.text).toContain("already pinned");
+    expect(located.text).not.toContain(`Project root: ${fx.meuProjeto}`);
+    const missing = await h.locateTool({ name: "proj-inexistente-zx1" });
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain("no directory named");
+    expect(missing.text).not.toContain(`Project root: ${fx.alpha}`);
+    expect(Array.isArray(missing.candidates) && missing.candidates.length).toBe(0);
+  });
+
+  test("a bare continuation turn reuses the project discovered earlier in the session", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await h.emit("before_agent_start", { prompt: "continue o proj-alpha-zx1", systemPrompt: ["BASE"] });
+    const results = await h.emit("before_agent_start", { prompt: "continue", systemPrompt: ["BASE"] });
+    const promptValue = recordOf(results[0])?.systemPrompt;
+    const joined = Array.isArray(promptValue) ? promptValue.filter((block): block is string => typeof block === "string").join("\n") : "";
+    expect(joined).toContain("discovered earlier this session");
+    expect(joined.split(fx.alpha).length - 1).toBe(1);
+  });
+
+  test("maestro_locate_project resolves by exact name only and never returns contents", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const unique = await h.locateTool({ name: "proj-alpha-zx1" });
+    expect(unique.isError).toBe(false);
+    expect(unique.text).toContain(`Project root: ${fx.alpha}`);
+    expect(unique.text).not.toContain("codigo-secreto-zx1");
+    expect(unique.text).not.toContain("secret.txt");
+    const ambiguous = await h.locateTool({ name: "proj-shared-zx1" });
+    expect(ambiguous.isError).toBe(false);
+    expect(ambiguous.text).toContain(fx.sharedA);
+    expect(ambiguous.text).toContain(fx.sharedB);
+    expect(ambiguous.text.toLowerCase()).not.toContain("ask the operator");
+    expect(ambiguous.text).toContain("list these candidates by name in your summary");
+    expect(Array.isArray(ambiguous.candidates) && ambiguous.candidates.length).toBe(2);
+    const missing = await h.locateTool({ name: "proj-inexistente-zx1" });
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain("no directory named");
+    for (const bad of ["../proj-alpha-zx1", "a/b", "a\\b", "", "  "]) {
+      const rejected = await h.locateTool({ name: bad });
+      expect(rejected.isError, bad).toBe(true);
+      expect(rejected.text).toContain("exact folder name");
+    }
+    const sub = await h.locateTool({ name: "proj-alpha-zx1" }, h.makeCtx({ agentKind: "sub" }));
+    expect(sub.isError).toBe(true);
+    expect(sub.text).toContain("subagents do not use");
+    const off = harness({ cwd: fx.vault });
+    maestroExtension(off.pi);
+    await off.start();
+    const offResult = await off.locateTool({ name: "proj-alpha-zx1" });
+    expect(offResult.isError).toBe(true);
+    expect(offResult.text).toContain("Maestro is off");
+  });
+});
+
+describe("maestro catalog, doctor and health", () => {
+  async function promptOf(h: { emit(event: string, payload: unknown): Promise<unknown[]> }, prompt: string): Promise<string> {
+    const results = await h.emit("before_agent_start", { prompt, systemPrompt: ["BASE"] });
+    const promptValue = recordOf(results[0])?.systemPrompt;
+    return Array.isArray(promptValue) ? promptValue.filter((block): block is string => typeof block === "string").join("\n") : "";
+  }
+
+  function elsewhereDir(): string {
+    const dir = path.join(tempDir("maestro-catalog-"), "custom-zx1");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "secret.txt"), "codigo-secreto-zx1", "utf8");
+    return dir;
+  }
+
+  test("catalog name and alias resolve in prompt, continuation and locate, without contents", async () => {
+    const fx = makeProjectsFixture();
+    const elsewhere = elsewhereDir();
+    writeCatalog(fx.vault, { projects: [{ name: "CatalogoZx", root: elsewhere, aliases: ["apelido-zx1"] }] });
+    const h = await armedHarness({ cwd: fx.vault });
+    const joined = await promptOf(h, "continue o apelido-zx1");
+    expect(joined).toContain(`Project root: ${elsewhere}`);
+    expect(joined).not.toContain("codigo-secreto-zx1");
+    const continued = await promptOf(h, "continue");
+    expect(continued).toContain("discovered earlier this session");
+    expect(continued.split(elsewhere).length - 1).toBe(1);
+    const byName = await h.locateTool({ name: "CatalogoZx" });
+    expect(byName.isError).toBe(false);
+    expect(byName.text).toContain(`Project root: ${elsewhere}`);
+    expect(byName.candidates).toEqual([elsewhere]);
+    const byAlias = await h.locateTool({ name: "apelido-zx1" });
+    expect(byAlias.isError).toBe(false);
+    expect(byAlias.candidates).toEqual([elsewhere]);
+    expect(byAlias.text).not.toContain("codigo-secreto-zx1");
+  });
+
+  test("catalog and discovery pointing at the same root deduplicate to one candidate", async () => {
+    const fx = makeProjectsFixture();
+    writeCatalog(fx.vault, { projects: [{ name: "proj-alpha-zx1", root: fx.alpha, aliases: ["proj-alpha-zx1"] }] });
+    const h = await armedHarness({ cwd: fx.vault });
+    const joined = await promptOf(h, "continue o proj-alpha-zx1");
+    expect(joined).toContain(`Project root: ${fx.alpha}`);
+    expect(joined).not.toContain("Ambiguous project name");
+    const located = await h.locateTool({ name: "proj-alpha-zx1" });
+    expect(located.isError).toBe(false);
+    expect(located.candidates).toEqual([fx.alpha]);
+  });
+
+  test("catalog collisions stay ambiguous: catalog-vs-catalog and catalog-vs-discovery", async () => {
+    const fx = makeProjectsFixture();
+    const elsewhereA = elsewhereDir();
+    const elsewhereB = path.join(tempDir("maestro-catalog-"), "custom-b-zx1");
+    fs.mkdirSync(elsewhereB, { recursive: true });
+    writeCatalog(fx.vault, {
+      projects: [
+        { name: "dupcat-zx1", root: elsewhereA },
+        { name: "outro-zx1", root: elsewhereB, aliases: ["dupcat-zx1"] },
+        { name: "proj-alpha-zx1", root: elsewhereA },
+      ],
+    });
+    const h = await armedHarness({ cwd: fx.vault });
+    const joined = await promptOf(h, "mexe no dupcat-zx1");
+    expect(joined).toContain('Ambiguous project name "dupcat-zx1"');
+    expect(joined).toContain(elsewhereA);
+    expect(joined).toContain(elsewhereB);
+    expect(joined).not.toContain(`Project root: ${elsewhereA}`);
+    const dup = await h.locateTool({ name: "dupcat-zx1" });
+    expect(Array.isArray(dup.candidates) && dup.candidates.length).toBe(2);
+    const clash = await h.locateTool({ name: "proj-alpha-zx1" });
+    expect(clash.text).toContain("Ambiguous project name");
+    expect(clash.text).toContain(fx.alpha);
+    expect(clash.text).toContain(elsewhereA);
+    expect(Array.isArray(clash.candidates) && clash.candidates.length).toBe(2);
+    h.notices.length = 0;
+    await h.command("maestro", "doctor");
+    expect(h.statusText()).toContain("colisões");
+    expect(h.statusText()).toContain("dupcat-zx1");
+    expect(h.statusText()).toContain("proj-alpha-zx1");
+  });
+
+  test("invalid catalog entries never resolve, discovery still works, and doctor reports the structure errors", async () => {
+    const fx = makeProjectsFixture();
+    const elsewhere = elsewhereDir();
+    const ghost = path.join(tempDir("maestro-catalog-"), "nao-existe-zx1");
+    writeCatalog(fx.vault, {
+      projects: [
+        { name: "relativo-zx1", root: "relativo/path" },
+        { name: "rede-zx1", root: "\\\\server\\share\\zx1" },
+        { name: "uncmista1-zx1", root: "\\/server/zx1" },
+        { name: "uncmista2-zx1", root: "/\\server/zx1" },
+        { name: "semdrive-zx1", root: "/Projetos/zx1" },
+        { name: "driverel-zx1", root: "C:zx1" },
+        { name: "escape-zx1", root: `${fx.vault}/../escape-zx1` },
+        { name: "interp-zx1", root: "${HOME}/zx1" },
+        { name: "fantasma-zx1", root: ghost },
+        { root: elsewhere },
+        { name: "aliasruim-zx1", root: elsewhere, aliases: "nao-lista" },
+        { name: "aliaspasta-zx1", root: elsewhere, aliases: ["a/b"] },
+        "nao-objeto",
+        { name: "bom-zx1", root: elsewhere },
+      ],
+    });
+    const h = await armedHarness({ cwd: fx.vault });
+    const joined = await promptOf(h, "continue o proj-alpha-zx1");
+    expect(joined).toContain(`Project root: ${fx.alpha}`);
+    for (const bad of ["relativo-zx1", "fantasma-zx1", "aliasruim-zx1"]) {
+      const located = await h.locateTool({ name: bad });
+      expect(located.isError, bad).toBe(true);
+      expect(located.text, bad).toContain("no directory named");
+      expect(located.text, bad).toContain("/maestro doctor");
+    }
+    const good = await h.locateTool({ name: "bom-zx1" });
+    expect(good.isError).toBe(false);
+    expect(good.candidates).toEqual([elsewhere]);
+    h.notices.length = 0;
+    await h.command("maestro", "doctor");
+    const doctor = h.statusText();
+    expect(doctor).toContain("inválido");
+    expect(doctor).toContain("caminho absoluto");
+    expect(doctor).toContain("UNC");
+    expect(doctor).toContain('"uncmista1-zx1"');
+    expect(doctor).toContain('"uncmista2-zx1"');
+    if (process.platform === "win32") expect(doctor).toContain("com drive no Windows");
+    expect(doctor).toContain('".."');
+    expect(doctor).toContain("interpolação");
+    expect(doctor).toContain("inexistente");
+    expect(doctor).toContain("apelido inválido");
+    expect(doctor).toContain('"aliases" deve ser');
+    expect(doctor).toContain("não é um objeto");
+  });
+
+  test("broken JSON catalog: discovery still works and doctor says JSON inválido without rewriting the file", async () => {
+    const fx = makeProjectsFixture();
+    const file = writeCatalog(fx.vault, "{quebrado");
+    const h = await armedHarness({ cwd: fx.vault });
+    const joined = await promptOf(h, "continue o proj-alpha-zx1");
+    expect(joined).toContain(`Project root: ${fx.alpha}`);
+    h.notices.length = 0;
+    await h.command("maestro", "doctor");
+    expect(h.statusText()).toContain("JSON inválido");
+    expect(fs.readFileSync(file, "utf8")).toBe("{quebrado");
+  });
+
+  test("a Verdict-pinned root still wins over a divergent catalog candidate", async () => {
+    const fx = makeProjectsFixture();
+    const elsewhere = elsewhereDir();
+    writeCatalog(fx.vault, { projects: [{ name: "pinnedcat-zx1", root: elsewhere }] });
+    const h = await armedHarness({ cwd: fx.vault });
+    h.setVerdictResponder((payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: fx.alpha,
+      pinned: true,
+      result: "clean",
+      reason: "stub pinned",
+      mainReview: false,
+    }));
+    const joined = await promptOf(h, "continue o pinnedcat-zx1");
+    expect(joined).toContain("already pinned");
+    expect(joined).not.toContain(`Project root: ${elsewhere}`);
+    const located = await h.locateTool({ name: "pinnedcat-zx1" });
+    expect(located.text).toContain("already pinned");
+    expect(located.text).not.toContain(`Project root: ${elsewhere}`);
+  });
+
+  test("pinned root that no longer exists is reported invalid-divergent, and the lock still bars a divergent Project root", async () => {
+    const fx = makeProjectsFixture();
+    const ghost = path.join(tempDir("maestro-catalog-"), "sumiu-zx1");
+    const h = await armedHarness({ cwd: fx.vault });
+    h.setVerdictResponder((payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: ghost,
+      pinned: true,
+      result: "clean",
+      reason: "stub pinned gone",
+      mainReview: false,
+    }));
+    const joined = await promptOf(h, "continue o proj-alpha-zx1");
+    expect(joined).toContain("already pinned");
+    expect(joined).toContain("no longer exists");
+    expect(joined).toContain("do not treat it as a valid destination");
+    expect(joined).not.toContain(`Project root: ${fx.alpha}`);
+    const located = await h.locateTool({ name: "proj-alpha-zx1" });
+    expect(located.text).toContain("no longer exists");
+    expect(located.text).not.toContain(`Project root: ${fx.alpha}`);
+    expect(located.text).toContain("never clears or replaces the Verdict pin");
+  });
+
+  test("catalog repoint never substitutes the earlier destination on continue; deleted root drops even with catalog unchanged", async () => {
+    const fx = makeProjectsFixture();
+    const rootA = elsewhereDir();
+    const rootB = elsewhereDir();
+    writeCatalog(fx.vault, { projects: [{ name: "troca-zx1", root: rootA, aliases: ["troca-alias-zx1"] }] });
+    const h = await armedHarness({ cwd: fx.vault });
+    const first = await promptOf(h, "continue o troca-alias-zx1");
+    expect(first).toContain(`Project root: ${rootA}`);
+    writeCatalog(fx.vault, { projects: [{ name: "troca-zx1", root: rootB, aliases: ["troca-alias-zx1"] }] });
+    const continued = await promptOf(h, "continue");
+    expect(continued).not.toContain(rootA);
+    expect(continued).not.toContain(rootB);
+    expect(continued).not.toContain("discovered earlier this session");
+    const rementioned = await promptOf(h, "continue o troca-alias-zx1");
+    expect(rementioned).toContain(`Project root: ${rootB}`);
+    fs.rmSync(rootB, { recursive: true, force: true });
+    const afterDelete = await promptOf(h, "continue");
+    expect(afterDelete).not.toContain(rootB);
+    expect(afterDelete).not.toContain("discovered earlier this session");
+  });
+
+  test("overlap on continue keeps ALL current candidates ambiguous (A+B then A+C never collapses to A alone)", async () => {
+    const fx = makeProjectsFixture();
+    const rootA = elsewhereDir();
+    const rootB = elsewhereDir();
+    const rootC = elsewhereDir();
+    writeCatalog(fx.vault, {
+      projects: [
+        { name: "overlap-zx1", root: rootA },
+        { name: "outro-b-zx1", root: rootB, aliases: ["overlap-zx1"] },
+      ],
+    });
+    const h = await armedHarness({ cwd: fx.vault });
+    const first = await promptOf(h, "continue o overlap-zx1");
+    expect(first).toContain('Ambiguous project name "overlap-zx1"');
+    expect(first).toContain(rootA);
+    expect(first).toContain(rootB);
+    writeCatalog(fx.vault, {
+      projects: [
+        { name: "overlap-zx1", root: rootA },
+        { name: "outro-c-zx1", root: rootC, aliases: ["overlap-zx1"] },
+      ],
+    });
+    const continued = await promptOf(h, "continue");
+    expect(continued).toContain("was ambiguous earlier this session");
+    expect(continued).toContain(rootA);
+    expect(continued).toContain(rootC);
+    expect(continued).not.toContain(rootB);
+    expect(continued.toLowerCase()).toContain("do not choose arbitrarily");
+  });
+
+  test("pinned root removed after being fixed: bare continue still warns, and locate miss warns without resolving onto it", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    h.setVerdictResponder((payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: fx.alpha,
+      pinned: true,
+      result: "clean",
+      reason: "stub pinned alpha",
+      mainReview: false,
+    }));
+    h.setHealthResponder("verdict:health", (payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: fx.alpha,
+      pinned: true,
+    }));
+    const first = await promptOf(h, "continue o proj-alpha-zx1");
+    expect(first).toContain(`Project root: ${fx.alpha}`);
+    fs.rmSync(fx.alpha, { recursive: true, force: true });
+    const continued = await promptOf(h, "continue");
+    expect(continued).toContain("already pinned");
+    expect(continued).toContain("no longer exists");
+    expect(continued).toContain("do not treat it as a valid destination");
+    expect(continued).not.toContain(`Project root: ${fx.alpha}`);
+    const repeated = await promptOf(h, "continue");
+    expect(repeated).toContain("already pinned");
+    expect(repeated).toContain("no longer exists");
+    expect(repeated).not.toContain(`Project root: ${fx.alpha}`);
+    const missing = await h.locateTool({ name: "proj-alpha-zx1" });
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain("no directory named");
+    expect(missing.text).toContain("no longer exists");
+    expect(missing.text).not.toContain(`Project root: ${fx.alpha}`);
+    expect(Array.isArray(missing.candidates) && missing.candidates.length).toBe(0);
+    const other = await h.locateTool({ name: "Meu projeto" });
+    expect(other.text).toContain("no longer exists");
+    expect(other.text).not.toContain(`Project root: ${fx.meuProjeto}`);
+    fs.mkdirSync(fx.alpha, { recursive: true });
+    const recovered = await promptOf(h, "continue");
+    expect(recovered).not.toContain("no longer exists");
+    const rementioned = await promptOf(h, "continue o proj-alpha-zx1");
+    expect(rementioned).toContain(`Project root: ${fx.alpha}`);
+  });
+
+  test("old Verdict without health: repeated plain continue omits the warning and never falls back to heavy verdict:query", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    let queryCalls = 0;
+    h.setVerdictResponder((payload) => {
+      queryCalls += 1;
+      return {
+        version: 1,
+        sessionId: payload.sessionId,
+        mode: "on",
+        root: fx.alpha,
+        pinned: true,
+        result: "clean",
+        reason: "stub pinned alpha",
+        mainReview: false,
+      };
+    });
+    const first = await promptOf(h, "continue o proj-alpha-zx1");
+    expect(first).toContain(`Project root: ${fx.alpha}`);
+    fs.rmSync(fx.alpha, { recursive: true, force: true });
+    const continued = await promptOf(h, "continue");
+    expect(continued).toContain("no longer exists");
+    queryCalls = 0;
+    const repeated = await promptOf(h, "continue");
+    expect(repeated).not.toContain("no longer exists");
+    expect(queryCalls).toBe(0);
+  });
+
+  test("maestro:health answers only the principal of the same session, in off and on", async () => {
+    const off = harness();
+    maestroExtension(off.pi);
+    await off.start();
+    const offAnswers = off.healthBus("maestro:health", "session-a").map(recordOf);
+    expect(offAnswers).toEqual([{ version: 1, sessionId: "session-a", mode: "off", root: null, pinned: false }]);
+    expect(off.healthBus("maestro:health", "outra-sessao")).toEqual([]);
+    const got: unknown[] = [];
+    // Test seam: the stub pi exposes the shared bus emit the type surface does not narrow.
+    const busPi = off.pi as unknown as { events: { emit(channel: string, data: unknown): void } };
+    busPi.events.emit("maestro:health", {
+      version: 2,
+      sessionId: "session-a",
+      respond: (answer: unknown) => got.push(answer),
+    });
+    expect(got).toEqual([]);
+    await off.command("maestro", "on");
+    expect(recordOf(off.healthBus("maestro:health", "session-a")[0])?.mode).toBe("on");
+    const sub = harness();
+    maestroExtension(sub.pi);
+    await sub.start(sub.makeCtx({ agentKind: "sub" }));
+    expect(sub.healthBus("maestro:health", "session-a")).toEqual([]);
+  });
+
+  test("doctor in off mode: absent catalog is not created, absent Verdict reads as optional and unconfirmed", async () => {
+    const fx = makeProjectsFixture();
+    const h = harness({ cwd: fx.vault });
+    maestroExtension(h.pi);
+    await h.start();
+    await h.command("maestro", "doctor");
+    const doctor = h.statusText();
+    expect(doctor).toContain("modo: off");
+    expect(doctor).toContain("estado: ausente");
+    expect(doctor).toContain("descoberta automática segue sem configuração");
+    expect(doctor).toContain("proj-shared-zx1");
+    expect(doctor).toContain("maestro_git: registrada por esta extensão");
+    expect(doctor).toContain("verdict:health não respondeu");
+    expect(doctor).toContain("indisponível ou incompatível");
+    expect(doctor).toContain("não confirma desinstalação");
+    expect(fs.existsSync(path.join(fx.vault, ".omp", "projects.json"))).toBe(false);
+  });
+
+  test("doctor uses verdict:health for root/pinned, never verdict:query, and changes no state", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    let queryCalls = 0;
+    h.setVerdictResponder((payload) => {
+      queryCalls += 1;
+      return {
+        version: 1,
+        sessionId: payload.sessionId,
+        mode: "on",
+        root: elsewhereDir(),
+        pinned: false,
+        result: "verified",
+        reason: "stub query must not be used by doctor",
+        mainReview: false,
+      };
+    });
+    h.setHealthResponder("verdict:health", (payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "once",
+      root: fx.alpha,
+      pinned: true,
+    }));
+    await h.toolCall("task", { task: "work" });
+    const entriesBefore = h.entries.length;
+    h.notices.length = 0;
+    await h.command("maestro", "doctor");
+    const doctor = h.statusText();
+    expect(queryCalls).toBe(0);
+    expect(doctor).toContain("verdict:health respondeu — modo once");
+    expect(doctor).toContain(`raiz ativa: ${fx.alpha}`);
+    expect(doctor).toContain("raiz fixada pelo Verdict: sim");
+    expect(doctor).toContain("task: observada nesta sessão");
+    expect(h.entries.length).toBe(entriesBefore);
+    expect(recordOf(h.healthBus("maestro:health", "session-a")[0])?.mode).toBe("on");
+    expect((await h.toolCall("bash", { command: "x" })).blocked).toBe(true);
+    h.setHealthResponder("verdict:health", (payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "bogus",
+      root: null,
+      pinned: false,
+    }));
+    h.notices.length = 0;
+    await h.command("maestro", "doctor");
+    expect(h.statusText()).toContain("verdict:health não respondeu");
+    expect(h.statusText()).toContain("não confirma desinstalação");
   });
 });
 
@@ -673,6 +1381,67 @@ describe("maestro once", () => {
       await h.stop();
       expect((await h.toolCall("bash", { command: "x" })).blocked, result).toBe(true);
     }
+  });
+
+  test("disarms on unverified: terminal for the revision, the cycle gate ends with the disarm", async () => {
+    const h = await onceHarness({ result: "unverified", changes: 1 });
+    await delegate(h);
+    await h.stop();
+    // Unlike pending/error, unverified does not hold `once`: after the disarm the policy is off
+    // (maestro_git inert, normal OMP rules) — documented limit, not a Verdict approval.
+    expect((await h.toolCall("bash", { command: "x" })).blocked).toBe(false);
+    const publish = await h.gitTool({ op: "status", cwd: h.cwd });
+    expect(publish.isError).toBe(true);
+    expect(publish.text).toContain("Maestro is off");
+  });
+
+  test("once stays armed while a parked root is pending; unverified still disarms", async () => {
+    const h = harness();
+    maestroExtension(h.pi);
+    await h.start();
+    await h.arm("once");
+    const rootA = path.join(h.cwd, "raiz-a");
+    const rootB = path.join(h.cwd, "raiz-b");
+    let resultB = "pending";
+    h.setHealthResponder("verdict:health", (payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "once",
+      root: rootA,
+      pinned: true,
+      roots: [
+        { root: rootA, state: "active" },
+        { root: rootB, state: "parked" },
+      ],
+    }));
+    h.setVerdictResponder((payload) => {
+      const root = typeof payload.root === "string" ? payload.root : rootA;
+      const isB = fwd(root).toLowerCase() === fwd(rootB).toLowerCase();
+      return {
+        version: 1,
+        sessionId: payload.sessionId,
+        mode: "once",
+        root,
+        pinned: true,
+        result: isB ? resultB : "clean",
+        reason: "stub por raiz",
+        mainReview: false,
+      };
+    });
+    const call = await h.toolCall("task", { agent: "task", task: "work" });
+    await h.toolResult("task", call.id);
+    await h.stop();
+    expect((await h.toolCall("bash", { command: "x" })).blocked).toBe(true);
+    resultB = "verified";
+    await h.stop();
+    expect((await h.toolCall("bash", { command: "x" })).blocked).toBe(false);
+    // Rearm: an unverified parked root is terminal, like a single unverified root.
+    await h.arm("once");
+    const call2 = await h.toolCall("task", { agent: "task", task: "work" });
+    await h.toolResult("task", call2.id);
+    resultB = "unverified";
+    await h.stop();
+    expect((await h.toolCall("bash", { command: "x" })).blocked).toBe(false);
   });
 });
 
@@ -2410,14 +3179,997 @@ describe("subagent git barrier", () => {
     expect((await a.toolCall("bash", { command: "git commit -m x" }, { ctx: sub })).blocked).toBe(false);
   });
 });
+describe("maestro task route markers", () => {
+  const agentAt = (input: unknown, index?: number): unknown => {
+    const rec = recordOf(input);
+    if (!rec) return undefined;
+    if (index === undefined) return rec.agent;
+    const items = Array.isArray(rec.tasks) ? rec.tasks : [];
+    return recordOf(items[index])?.agent;
+  };
+  const withRoot = (cwd: string): string => `Project root: ${cwd}\nMaestro route: bulk-read\nMap every file for: where is X?`;
+
+  test("bulk-read flat routes to scout; text untouched, no model set", async () => {
+    const h = await armedHarness();
+    const taskText = withRoot(h.cwd);
+    const input = { task: taskText, solutionSpace: "open" };
+    const result = await h.toolCall("task", input);
+    expect(result.blocked).toBe(false);
+    expect(agentAt(result.input)).toBe("scout");
+    const out = recordOf(result.input);
+    expect(out?.task).toBe(taskText);
+    expect(out?.solutionSpace).toBe("open");
+    expect(out && "model" in out).toBe(false);
+  });
+
+  test("code-write routes to sonic only with a concrete existing Reference (relative resolves against the Project root line)", async () => {
+    const h = await armedHarness();
+    fs.writeFileSync(path.join(h.cwd, "ref-model.ts"), "export const x = 1;\n", "utf8");
+    const taskText = `Project root: ${h.cwd}\nMaestro route: code-write\nReference: ref-model.ts\nGenerate following the reference.`;
+    const result = await h.toolCall("task", { task: taskText, solutionSpace: "given" });
+    expect(agentAt(result.input)).toBe("sonic");
+    expect(recordOf(result.input)?.task).toBe(taskText);
+  });
+
+  test("invalid marks route nothing and return the call untouched", async () => {
+    const h = await armedHarness();
+    fs.writeFileSync(path.join(h.cwd, "ref-model.ts"), "x\n", "utf8");
+    const cases: [string, Record<string, unknown>][] = [
+      ["code-write without Reference", { task: `Project root: ${h.cwd}\nMaestro route: code-write\nGenerate.` }],
+      ["code-write with missing Reference", { task: `Project root: ${h.cwd}\nMaestro route: code-write\nReference: no-such-file-zx1.ts\nGenerate.` }],
+      ["code-write with interpolated Reference", { task: `Project root: ${h.cwd}\nMaestro route: code-write\nReference: ${"${HOME}"}/ref-model.ts\nGenerate.` }],
+      ["marker on the first line", { task: `Maestro route: bulk-read\nProject root: ${h.cwd}\nMap.` }],
+      ["marker inline in a sentence", { task: `Project root: ${h.cwd}\nPlease Maestro route: bulk-read this repo.\nMap.` }],
+      ["both markers", { task: `Project root: ${h.cwd}\nMaestro route: bulk-read\nMaestro route: code-write\nReference: ref-model.ts\nDo.` }],
+      ["duplicated marker", { task: `Project root: ${h.cwd}\nMaestro route: bulk-read\nMaestro route: bulk-read\nMap.` }],
+      ["marker on line 2 without a Project root first line", { task: `Contexto previo\nMaestro route: bulk-read\nMap.` }],
+      ["marker inside a Markdown example in the body", { task: [`Project root: ${h.cwd}`, "Maestro route: bulk-read", "Map:", "```md", "Maestro route: bulk-read", "```"].join("\n") }],
+      ["bulk-read with a Reference line", { task: `Project root: ${h.cwd}\nMaestro route: bulk-read\nReference: ref-model.ts\nMap.` }],
+      ["relative Project root", { task: `Project root: proj-relativo-zx1\nMaestro route: bulk-read\nMap.` }],
+      ["UNC Project root", { task: `Project root: \\\\server-zx1\\share\\proj\nMaestro route: bulk-read\nMap.` }],
+      ["missing Project root directory", { task: `Project root: ${path.join(h.cwd, "nao-existe-zx1")}\nMaestro route: bulk-read\nMap.` }],
+      ["code-write Reference is a directory", { task: `Project root: ${h.cwd}\nMaestro route: code-write\nReference: ${h.cwd}\nGenerate.` }],
+    ];
+    for (const [name, input] of cases) {
+      const result = await h.toolCall("task", input);
+      expect(result.blocked, name).toBe(false);
+      expect(result.input, name).toBe(input);
+    }
+  });
+
+  test("Reference must be a real file inside the declared root: ../, plain .. segment, absolute outside, UNC (mixed included), directory and symlink escape refused", async () => {
+    const h = await armedHarness();
+    const proj = path.join(h.cwd, "proj-zx1");
+    fs.mkdirSync(path.join(proj, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(proj, "modelo.ts"), "x\n", "utf8");
+    fs.writeFileSync(path.join(h.cwd, "fora.ts"), "x\n", "utf8");
+    const mk = (ref: string) => ({ task: `Project root: ${proj}\nMaestro route: code-write\nReference: ${ref}\nGenerate.` });
+    expect(agentAt((await h.toolCall("task", mk("modelo.ts"))).input)).toBe("sonic");
+    expect(agentAt((await h.toolCall("task", mk(path.join(proj, "modelo.ts")))).input)).toBe("sonic");
+    const refused = ["../fora.ts", "sub/../modelo.ts", path.join(h.cwd, "fora.ts"), "\\\\server-zx1\\share\\modelo.ts", "\\\\/server-zx1/share/modelo.ts", "//server-zx1/share/modelo.ts", "sub", "."];
+    for (const ref of refused) {
+      const input = mk(ref);
+      expect((await h.toolCall("task", input)).input, ref).toBe(input);
+    }
+    try {
+      fs.symlinkSync(path.join(h.cwd, "fora.ts"), path.join(proj, "link-fora.ts"), "file");
+      const input = mk("link-fora.ts");
+      expect((await h.toolCall("task", input)).input).toBe(input);
+    } catch {
+      // Platform refused the link itself; containment still runs on realpaths when a link exists.
+    }
+    const outsideDir = path.join(h.cwd, "fora-dir-zx1");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, "segredo.ts"), "x\n", "utf8");
+    try {
+      fs.symlinkSync(outsideDir, path.join(proj, "atalho"), "junction");
+      const input = mk("atalho/segredo.ts");
+      expect((await h.toolCall("task", input)).input).toBe(input);
+    } catch {
+      // Junction creation unavailable here; the realpath comparison covers it where links exist.
+    }
+  });
+
+  test("explicit choices always win: specialist, verifier, model; default agent and empty model/agent are routable", async () => {
+    const h = await armedHarness();
+    const text = withRoot(h.cwd);
+    const kept: Record<string, unknown>[] = [
+      { agent: "reviewer", task: text },
+      { agent: "verifier", task: text },
+      { agent: "m1", task: text },
+      { model: "openai/gpt-5-mini", task: text },
+      { agent: "scout", task: `Project root: ${h.cwd}\nMaestro route: code-write\nReference: ref-model.ts\nGenerate.` },
+    ];
+    fs.writeFileSync(path.join(h.cwd, "ref-model.ts"), "x\n", "utf8");
+    for (const input of kept) {
+      const result = await h.toolCall("task", input);
+      expect(result.input, JSON.stringify(input.agent ?? input.model)).toBe(input);
+    }
+    expect(agentAt((await h.toolCall("task", { agent: "task", task: text })).input)).toBe("scout");
+    expect(agentAt((await h.toolCall("task", { model: "", task: text })).input)).toBe("scout");
+    expect(agentAt((await h.toolCall("task", { agent: " ", task: text })).input)).toBe("scout");
+  });
+
+  test("incompatible item attributes keep the item untouched", async () => {
+    const h = await armedHarness();
+    const text = withRoot(h.cwd);
+    const blockers: Record<string, unknown>[] = [
+      { outputSchema: { type: "object" } },
+      { schemaMode: "strict" },
+      { tools: ["some_tool"] },
+      { effort: "hi" },
+      { isolated: true },
+    ];
+    for (const extra of blockers) {
+      const input = { ...extra, task: text };
+      const result = await h.toolCall("task", input);
+      expect(result.input, Object.keys(extra)[0]).toBe(input);
+    }
+  });
+
+  test("batch: only marked default items route; context, wake, names and unmarked items preserved; marker in context routes nothing", async () => {
+    const h = await armedHarness();
+    fs.writeFileSync(path.join(h.cwd, "ref-model.ts"), "x\n", "utf8");
+    const rootLine = `Project root: ${h.cwd}`;
+    const input = {
+      context: "shared background",
+      wake: "all",
+      tasks: [
+        { name: "Scan", task: `${rootLine}\nMaestro route: bulk-read\nMap.`, solutionSpace: "open" },
+        { name: "Plain", task: `${rootLine}\nDo the thing.`, solutionSpace: "given" },
+        { name: "Review", agent: "reviewer", task: `${rootLine}\nMaestro route: bulk-read\nReview.`, solutionSpace: "open" },
+        { name: "Gen", task: `${rootLine}\nMaestro route: code-write\nReference: ref-model.ts\nGenerate.`, solutionSpace: "given" },
+      ],
+    };
+    const result = await h.toolCall("task", input);
+    const out = recordOf(result.input);
+    expect(out?.context).toBe("shared background");
+    expect(out?.wake).toBe("all");
+    expect(agentAt(result.input, 0)).toBe("scout");
+    expect(agentAt(result.input, 1)).toBeUndefined();
+    expect(agentAt(result.input, 2)).toBe("reviewer");
+    expect(agentAt(result.input, 3)).toBe("sonic");
+    const items = Array.isArray(out?.tasks) ? out.tasks : [];
+    expect(recordOf(items[0])?.name).toBe("Scan");
+    expect(recordOf(items[0])?.task).toBe(input.tasks[0].task);
+    expect(items[1]).toBe(input.tasks[1]);
+
+    const contextOnly = { context: "Maestro route: bulk-read", tasks: [{ task: `${rootLine}\nMap.`, solutionSpace: "open" }] };
+    expect((await h.toolCall("task", contextOnly)).input).toBe(contextOnly);
+  });
+
+  test("steps: only the first prompt carries the header; a header in a later step never routes, and a duplicate marker/Reference in a later step invalidates a valid first-step header", async () => {
+    const h = await armedHarness();
+    const steps = [`Project root: ${h.cwd}\nMaestro route: bulk-read\nMap every file.`, "Report the answer."];
+    const input = { steps, solutionSpace: "open" };
+    const result = await h.toolCall("task", input);
+    expect(agentAt(result.input)).toBe("scout");
+    expect(recordOf(result.input)?.steps).toEqual(steps);
+
+    const lateInput = { steps: [`Project root: ${h.cwd}\nMap every file.`, `Project root: ${h.cwd}\nMaestro route: bulk-read\nMap.`], solutionSpace: "open" };
+    expect((await h.toolCall("task", lateInput)).input).toBe(lateInput);
+
+    const dupMarker = { steps: [`Project root: ${h.cwd}\nMaestro route: bulk-read\nMap every file.`, "Example:\nMaestro route: bulk-read"], solutionSpace: "open" };
+    expect((await h.toolCall("task", dupMarker)).input).toBe(dupMarker);
+    const dupReference = { steps: [`Project root: ${h.cwd}\nMaestro route: bulk-read\nMap every file.`, "Reference: ref-model.ts"], solutionSpace: "open" };
+    expect((await h.toolCall("task", dupReference)).input).toBe(dupReference);
+  });
+
+  test("routing is idempotent: a routed call fed back in is left untouched", async () => {
+    const h = await armedHarness();
+    const once = await h.toolCall("task", { task: withRoot(h.cwd), solutionSpace: "open" });
+    expect(agentAt(once.input)).toBe("scout");
+    const twiceInput = once.input;
+    const twice = await h.toolCall("task", twiceInput);
+    expect(twice.input).toBe(twiceInput);
+    expect(agentAt(twice.input)).toBe("scout");
+  });
+
+  test("bundled profiles route with no settings surface at all (availability is the host's bundled set; an unavailable profile fails preflight before anything runs)", async () => {
+    const h = await armedHarness();
+    const root = h.cwd;
+    expect(agentAt((await h.toolCall("task", { task: withRoot(root) })).input)).toBe("scout");
+    fs.writeFileSync(path.join(root, "ref-model.ts"), "x\n", "utf8");
+    const gen = { task: `Project root: ${root}\nMaestro route: code-write\nReference: ref-model.ts\nGenerate.` };
+    expect(agentAt((await h.toolCall("task", gen)).input)).toBe("sonic");
+  });
+
+  test("mode off and subagent calls are never routed", async () => {
+    const off = harness();
+    maestroExtension(off.pi);
+    await off.start();
+    const offInput = { task: withRoot(off.cwd) };
+    expect((await off.toolCall("task", offInput)).input).toBe(offInput);
+
+    const h = await armedHarness();
+    const subCtx = h.makeCtx({ agentKind: "sub", cwd: h.cwd, parentId: "session-a" });
+    const subInput = { task: withRoot(h.cwd) };
+    expect((await h.toolCall("task", subInput, { ctx: subCtx })).input).toBe(subInput);
+  });
+
+  test("batch mixing a verifier with a valid marked executor is refused before dispatch; verifier alone or unmarked batch passes untouched", async () => {
+    const h = await armedHarness();
+    const root = `Project root: ${h.cwd}`;
+    const mixed = {
+      context: "round",
+      tasks: [
+        { name: "Scan", task: `${root}\nMaestro route: bulk-read\nMap.`, solutionSpace: "open" },
+        { name: "Verify", agent: "verifier", task: `${root}\nReview.`, solutionSpace: "open" },
+      ],
+    };
+    const refused = await h.toolCall("task", mixed);
+    expect(refused.blocked).toBe(true);
+    expect(refused.reason).toContain("separate task call");
+    const loneVerifier = { agent: "verifier", task: `${root}\nReview.` };
+    const lone = await h.toolCall("task", loneVerifier);
+    expect(lone.blocked).toBe(false);
+    expect(lone.input).toBe(loneVerifier);
+    const unmarked = {
+      context: "round",
+      tasks: [
+        { name: "Do", task: `${root}\nWork.`, solutionSpace: "given" },
+        { name: "Verify", agent: "verifier", task: `${root}\nReview.`, solutionSpace: "open" },
+      ],
+    };
+    const okBatch = await h.toolCall("task", unmarked);
+    expect(okBatch.blocked).toBe(false);
+    expect(okBatch.input).toBe(unmarked);
+  });
+
+  test("protocol teaches both markers and the single default-profile retry on unavailable preflight", async () => {
+    const h = await armedHarness();
+    const results = await h.emit("before_agent_start", { prompt: "work", systemPrompt: "BASE" }, h.ctx);
+    const joined = results.map((r) => (recordOf(r)?.systemPrompt as string[] | undefined) ?? []).flat().join("\n");
+    expect(joined).toContain("Maestro route: bulk-read");
+    expect(joined).toContain("Maestro route: code-write");
+    expect(joined).toContain("Reference:");
+    expect(joined).toContain("retry that delegation ONCE without the marker");
+    expect(joined).toContain("never resend work that already started");
+    expect(joined).toContain("first step only");
+    expect(joined).toContain("verifier and marked executors in the same batch");
+  });
+});
+
+describe("maestro_fleet", () => {
+  type FleetHarness = {
+    fleetTool: (params: unknown, ctx?: unknown) => Promise<{ text: string; isError: boolean; details: Record<string, unknown> }>;
+    toolCall: (toolName: string, input: unknown, over?: { ctx?: unknown; id?: string; parentToolCallId?: string }) => Promise<{ blocked: boolean; id: string; reason: string; input: unknown }>;
+    lifecycle: (payload: unknown) => void;
+    toolResultFleet: (
+      toolName: string,
+      id: string,
+      result: { input?: unknown; content?: unknown; details?: unknown; isError?: boolean },
+      ctx?: unknown,
+    ) => Promise<void>;
+  };
+  type ProjectsFixture = {
+    alpha: string;
+    sharedA: string;
+    sharedB: string;
+    meu: string;
+    meuProjeto: string;
+    app: string;
+    rootB: string;
+    vault: string;
+  };
+
+  async function planAB(h: FleetHarness, fx: ProjectsFixture) {
+    return h.fleetTool({
+      op: "plan",
+      targets: [
+        { project: fx.alpha, goal: "meta alpha-zx1" },
+        { project: "Meu projeto", goal: "meta meu-zx1" },
+      ],
+    });
+  }
+
+  async function runTask(
+    h: FleetHarness,
+    root: string,
+    agentId: string,
+    jobId: string,
+    final: "completed" | "failed" | null,
+  ) {
+    const input = { agent: "task", task: `Project root: ${root}\nTrabalhar ${agentId}` };
+    const call = await h.toolCall("task", input);
+    expect(call.blocked, agentId).toBe(false);
+    h.lifecycle({ id: agentId, agent: "task", status: "started", parentToolCallId: call.id, index: 0 });
+    await h.toolResultFleet("task", call.id, {
+      input,
+      content: [{ type: "text", text: `Spawned agent \`${agentId}\` (job \`${jobId}\`).` }],
+    });
+    if (final) h.lifecycle({ id: agentId, agent: "task", status: final, parentToolCallId: call.id, index: 0 });
+    return call;
+  }
+
+  const fleetStates = (result: { details: Record<string, unknown> }): string[] => {
+    const targets = Array.isArray(result.details.targets) ? result.details.targets : [];
+    return targets.map((entry) => String(recordOf(entry)?.state ?? ""));
+  };
+
+  test("plan resolves absolute path and folder name, notifies the operator, persists and registers essential", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    expect(recordOf(h.tools.get("maestro_fleet"))?.loadMode).toBe("essential");
+    expect((await h.toolCall("maestro_fleet", { op: "status" })).blocked).toBe(false);
+    const res = await planAB(h, fx);
+    expect(res.isError).toBe(false);
+    expect(res.text).toContain(fx.alpha);
+    expect(res.text).toContain(fx.meuProjeto);
+    expect(res.text).toContain("meta alpha-zx1");
+    expect(h.notices.join("\n")).toContain("Plano de frota");
+    expect(h.notices.join("\n")).toContain("meta meu-zx1");
+    expect(h.entries.some((entry) => recordOf(entry.data)?.fleet !== undefined)).toBe(true);
+    const targets = Array.isArray(res.details.targets) ? res.details.targets.map(recordOf) : [];
+    expect(targets.map((entry) => fwd(String(entry?.root)))).toEqual([fwd(fx.alpha), fwd(fx.meuProjeto)]);
+    expect(fleetStates({ details: res.details })).toEqual(["pendente", "pendente"]);
+  });
+
+  test("ambiguous, nonexistent, repeated and out-of-range plans are refused whole", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const ambiguous = await h.fleetTool({
+      op: "plan",
+      targets: [
+        { project: "proj-shared-zx1", goal: "g" },
+        { project: fx.alpha, goal: "g" },
+      ],
+    });
+    expect(ambiguous.isError).toBe(true);
+    expect(ambiguous.text).toContain("proj-shared-zx1");
+    expect(ambiguous.text).toContain("ambíguo");
+    const ghost = path.join(fx.vault, "nao-existe-zx1");
+    const missing = await h.fleetTool({
+      op: "plan",
+      targets: [
+        { project: "nao-existe-zx1", goal: "g" },
+        { project: ghost, goal: "g" },
+      ],
+    });
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain("nao-existe-zx1");
+    const repeated = await h.fleetTool({
+      op: "plan",
+      targets: [
+        { project: "proj-alpha-zx1", goal: "g" },
+        { project: fx.alpha, goal: "g" },
+      ],
+    });
+    expect(repeated.isError).toBe(true);
+    expect(repeated.text).toContain("repetido");
+    const one = await h.fleetTool({ op: "plan", targets: [{ project: fx.alpha, goal: "g" }] });
+    expect(one.isError).toBe(true);
+    expect(one.text).toContain("2 a 10");
+    const many = await h.fleetTool({
+      op: "plan",
+      targets: Array.from({ length: 11 }, (_, index) => ({ project: `alvo-${index}`, goal: "g" })),
+    });
+    expect(many.isError).toBe(true);
+    expect(many.text).toContain("2 a 10");
+    const status = await h.fleetTool({ op: "status" });
+    expect(status.text).toContain("nenhum plano");
+  });
+
+  test("a new plan is refused while a fleet target has a running agent", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    expect((await planAB(h, fx)).isError).toBe(false);
+    await runTask(h, fx.alpha, "agent-a1", "job-a1", null);
+    const refused = await planAB(h, fx);
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain("rodando");
+    h.lifecycle({ id: "agent-a1", agent: "task", status: "completed" });
+    expect((await planAB(h, fx)).isError).toBe(false);
+  });
+
+  test("status links agents by Project root, partial success and failure, verdict queried per root", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const queriedRoots: string[] = [];
+    h.setVerdictResponder((payload) => {
+      const root = typeof payload.root === "string" ? payload.root : "";
+      queriedRoots.push(root);
+      const isAlpha = fwd(root).toLowerCase() === fwd(fx.alpha).toLowerCase();
+      return {
+        version: 1,
+        sessionId: payload.sessionId,
+        mode: "on",
+        root: root || null,
+        pinned: true,
+        pinnedBy: "delegation",
+        result: isAlpha ? "verified" : "pending",
+        reason: "stub por raiz",
+        mainReview: false,
+        paths: [],
+      };
+    });
+    await planAB(h, fx);
+    await runTask(h, fx.alpha, "agent-ok", "job-ok", "completed");
+    await runTask(h, fx.meuProjeto, "agent-bad", "job-bad", "failed");
+    const status = await h.fleetTool({ op: "status" });
+    expect(status.isError).toBe(false);
+    expect(queriedRoots).toContain(fx.alpha);
+    expect(queriedRoots).toContain(fx.meuProjeto);
+    expect(fleetStates(status)).toEqual(["entregue", "falhou"]);
+    expect(status.text).toContain("agent-ok");
+    expect(status.text).toContain("agent-bad");
+    const targets = Array.isArray(status.details.targets) ? status.details.targets.map(recordOf) : [];
+    expect(recordOf(targets[0]?.verdict)?.result).toBe("verified");
+    expect(recordOf(targets[1]?.verdict)?.result).toBe("pending");
+    expect(fwd(String(recordOf(targets[0]?.verdict)?.root))).toBe(fwd(fx.alpha));
+  });
+
+  test("a task that ran without agent evidence reads as desconhecido, never as success", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await planAB(h, fx);
+    const input = { agent: "task", task: `Project root: ${fx.alpha}\nTrabalhar` };
+    const call = await h.toolCall("task", input);
+    expect(call.blocked).toBe(false);
+    await h.toolResultFleet("task", call.id, { input, content: [], details: {} });
+    const status = await h.fleetTool({ op: "status" });
+    expect(fleetStates(status)[0]).toBe("desconhecido");
+    expect(status.text).not.toContain("entregue");
+  });
+
+  test("stop all cancels only fleet jobs, reports cancelAsyncJob=false and leaves foreign jobs untouched", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    h.setRunningJobs([{ id: "job-foreign" }]);
+    h.setCancelResult("job-b1", false);
+    await planAB(h, fx);
+    await runTask(h, fx.alpha, "agent-a1", "job-a1", null);
+    await runTask(h, fx.meuProjeto, "agent-b1", "job-b1", null);
+    const stopped = await h.fleetTool({ op: "stop" });
+    expect([...h.cancelCalls].sort()).toEqual(["job-a1", "job-b1"]);
+    expect(h.cancelCalls).not.toContain("job-foreign");
+    expect(stopped.text).toContain("agent-b1");
+    expect(stopped.text).toContain("não parou");
+    const status = await h.fleetTool({ op: "status" });
+    expect(fleetStates(status)).toEqual(["parado", "rodando"]);
+  });
+
+  test("stop by target stops only his agents; task to a stopped target is refused until a new plan", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await planAB(h, fx);
+    await runTask(h, fx.alpha, "agent-a1", "job-a1", null);
+    await runTask(h, fx.meuProjeto, "agent-b1", "job-b1", null);
+    const stopped = await h.fleetTool({ op: "stop", project: "proj-alpha-zx1" });
+    expect(stopped.isError).toBe(false);
+    expect(h.cancelCalls).toEqual(["job-a1"]);
+    const refused = await h.toolCall("task", { agent: "task", task: `Project root: ${fx.alpha}\nDe novo` });
+    expect(refused.blocked).toBe(true);
+    expect(refused.reason).toContain("parado");
+    const other = await h.toolCall("task", { agent: "task", task: `Project root: ${fx.meuProjeto}\nSegue` });
+    expect(other.blocked).toBe(false);
+    h.lifecycle({ id: "agent-b1", agent: "task", status: "completed" });
+    expect((await planAB(h, fx)).isError).toBe(false);
+    const again = await h.toolCall("task", { agent: "task", task: `Project root: ${fx.alpha}\nDe novo` });
+    expect(again.blocked).toBe(false);
+  });
+
+  test("stop without a plan or with an unknown project cancels nothing", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const noPlan = await h.fleetTool({ op: "stop" });
+    expect(noPlan.isError).toBe(true);
+    expect(noPlan.text).toContain("nenhum plano");
+    await planAB(h, fx);
+    const unknown = await h.fleetTool({ op: "stop", project: "inexistente-zx1" });
+    expect(unknown.isError).toBe(true);
+    expect(unknown.text).toContain("inexistente-zx1");
+    expect(h.cancelCalls).toEqual([]);
+  });
+
+  test("subagents and a disarmed Maestro cannot use maestro_fleet", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const subCtx = h.makeCtx({ agentKind: "sub" });
+    const fromSub = await h.fleetTool({ op: "plan", targets: [{ project: fx.alpha, goal: "g" }, { project: fx.meu, goal: "g" }] }, subCtx);
+    expect(fromSub.isError).toBe(true);
+    expect(fromSub.text).toContain("subagents");
+    const off = harness({ cwd: fx.vault });
+    maestroExtension(off.pi);
+    await off.start();
+    const fromOff = await off.fleetTool({ op: "status" });
+    expect(fromOff.isError).toBe(true);
+    expect(fromOff.text).toContain("off");
+  });
+
+  test("session restore turns running into interrompido; switching to a branch without fleet leaks nothing", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await planAB(h, fx);
+    await runTask(h, fx.alpha, "agent-a1", "job-a1", null);
+    const restored = harness({ cwd: fx.vault, branch: h.entries });
+    maestroExtension(restored.pi);
+    await restored.start();
+    await restored.command("maestro", "fleet");
+    expect(restored.statusText()).toContain("interrompido");
+    expect(restored.statusText()).toContain(fx.alpha);
+    restored.entries.splice(0);
+    await restored.emit("session_switch", {}, restored.ctx);
+    restored.notices.length = 0;
+    await restored.command("maestro", "fleet");
+    expect(restored.statusText()).toContain("nenhum plano");
+  });
+
+  test("/maestro fleet mirrors status and /maestro stop cancels without confirmation", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await planAB(h, fx);
+    await runTask(h, fx.alpha, "agent-a1", "job-a1", null);
+    h.notices.length = 0;
+    await h.command("maestro", "fleet");
+    expect(h.statusText()).toContain("rodando");
+    expect(h.statusText()).toContain("agent-a1");
+    h.notices.length = 0;
+    await h.command("maestro", "stop");
+    expect(h.statusText()).toContain("parado");
+    expect(h.cancelCalls).toEqual(["job-a1"]);
+    expect(h.confirmCalls.length).toBe(0);
+  });
+
+  test("a resumed agent counts as running again and a verifier never defines target state", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await planAB(h, fx);
+    await runTask(h, fx.alpha, "agent-a1", "job-a1", "completed");
+    expect(fleetStates(await h.fleetTool({ op: "status" }))[0]).toBe("entregue");
+    h.lifecycle({ id: "agent-a1", agent: "task", status: "started" });
+    expect(fleetStates(await h.fleetTool({ op: "status" }))[0]).toBe("rodando");
+    const verifier = await h.toolCall("task", { agent: "verifier", task: `Project root: ${fx.meuProjeto}\nRevisar` });
+    expect(verifier.blocked).toBe(false);
+    h.lifecycle({ id: "verifier-1", agent: "verifier", status: "failed", parentToolCallId: verifier.id, index: 0 });
+    expect(fleetStates(await h.fleetTool({ op: "status" }))[1]).toBe("pendente");
+  });
+
+  test("with the Verdict armed, switching fleet target while an agent runs is refused", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    h.setHealthResponder("verdict:health", (payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: fx.alpha,
+      pinned: false,
+    }));
+    await planAB(h, fx);
+    await runTask(h, fx.alpha, "agent-a1", "job-a1", null);
+    const refused = await h.toolCall("task", { agent: "task", task: `Project root: ${fx.meuProjeto}\nTrocar` });
+    expect(refused.blocked).toBe(true);
+    expect(refused.reason).toContain("rodando");
+    h.lifecycle({ id: "agent-a1", agent: "task", status: "completed" });
+    const allowed = await h.toolCall("task", { agent: "task", task: `Project root: ${fx.meuProjeto}\nTrocar` });
+    expect(allowed.blocked).toBe(false);
+  });
+
+  test("maestro_git consults the Verdict with each target repo root: approved commits, pending refused", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const repoA = makeRepo();
+    const repoB = makeRepo();
+    for (const repo of [repoA, repoB]) fs.writeFileSync(path.join(repo, "code.ts"), "export const x = 1;\n", "utf8");
+    const queriedRoots: string[] = [];
+    const sameRepo = (left: string, right: string): boolean =>
+      fwd(left).toLowerCase() === fwd(right).toLowerCase();
+    h.setVerdictResponder((payload) => {
+      const root = typeof payload.root === "string" ? payload.root : "";
+      queriedRoots.push(root);
+      if (sameRepo(root, repoA)) {
+        return { version: 1, sessionId: payload.sessionId, mode: "on", root: repoA, pinned: true, pinnedBy: "delegation", result: "verified", reason: "", mainReview: false, paths: ["code.ts"] };
+      }
+      if (sameRepo(root, repoB)) {
+        return { version: 1, sessionId: payload.sessionId, mode: "on", root: repoB, pinned: true, pinnedBy: "delegation", result: "pending", reason: "stub pendente", mainReview: false };
+      }
+      return { version: 1, sessionId: payload.sessionId, mode: "off", root: root || null, pinned: false, result: "off", reason: "", mainReview: false };
+    });
+    await h.fleetTool({ op: "plan", targets: [{ project: repoA, goal: "a" }, { project: repoB, goal: "b" }] });
+    const headA = git(repoA, ["rev-parse", "HEAD"]).stdout;
+    const headB = git(repoB, ["rev-parse", "HEAD"]).stdout;
+    const commitA = await h.gitTool({ op: "commit", cwd: repoA, paths: ["code.ts"], message: "a" });
+    expect(commitA.isError).toBe(false);
+    expect(git(repoA, ["rev-parse", "HEAD"]).stdout).not.toBe(headA);
+    expect(h.confirmCalls.length).toBe(1);
+    const commitB = await h.gitTool({ op: "commit", cwd: repoB, paths: ["code.ts"], message: "b" });
+    expect(commitB.isError).toBe(true);
+    expect(commitB.text).toContain("pending");
+    expect(git(repoB, ["rev-parse", "HEAD"]).stdout).toBe(headB);
+    expect(h.confirmCalls.length).toBe(1);
+    expect(queriedRoots.some((root) => sameRepo(root, repoA))).toBe(true);
+    expect(queriedRoots.some((root) => sameRepo(root, repoB))).toBe(true);
+  });
+
+  test("pinnedBy delegation lets an explicitly named project be suggested again; operator keeps suppression", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const pinnedAnswer = (pinnedBy: string) => (payload: Record<string, unknown>) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: fx.meuProjeto,
+      pinned: true,
+      pinnedBy,
+      result: "clean",
+      reason: "stub pinned",
+      mainReview: false,
+    });
+    const promptText = async (prompt: string): Promise<string> => {
+      const results = await h.emit("before_agent_start", { prompt, systemPrompt: ["BASE"] });
+      const blocks = recordOf(results[0])?.systemPrompt;
+      return Array.isArray(blocks) ? blocks.filter((block): block is string => typeof block === "string").join("\n") : "";
+    };
+    h.setVerdictResponder(pinnedAnswer("delegation"));
+    const delegated = await promptText("continue o proj-alpha-zx1");
+    expect(delegated).toContain(`Project root: ${fx.alpha}`);
+    expect(delegated).not.toContain("already pinned");
+    const located = await h.locateTool({ name: "proj-alpha-zx1" });
+    expect(located.text).toContain(`Project root: ${fx.alpha}`);
+    h.setVerdictResponder(pinnedAnswer("operator"));
+    const held = await promptText("continue o proj-alpha-zx1");
+    expect(held).toContain("already pinned");
+    expect(held).not.toContain(`Project root: ${fx.alpha}`);
+  });
+
+  test("stop race: task liberado antes do stop e agente nascido depois é cancelado ao ganhar job", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await planAB(h, fx);
+    const input = { agent: "task", task: `Project root: ${fx.alpha}\nNascer depois` };
+    const call = await h.toolCall("task", input);
+    expect(call.blocked).toBe(false);
+    const stopped = await h.fleetTool({ op: "stop", project: "proj-alpha-zx1" });
+    expect(stopped.isError).toBe(false);
+    h.lifecycle({ id: "agent-born", agent: "task", status: "started", parentToolCallId: call.id, index: 0 });
+    const during = await h.fleetTool({ op: "status" });
+    expect(fleetStates(during)[0]).toBe("rodando");
+    expect(during.text).toContain("stop não o alcançou");
+    const refused = await h.toolCall("task", { agent: "task", task: `Project root: ${fx.alpha}\nDe novo` });
+    expect(refused.blocked).toBe(true);
+    expect(refused.reason).toContain("parado");
+    await h.toolResultFleet("task", call.id, {
+      input,
+      content: [{ type: "text", text: "Spawned agent `agent-born` (job `job-born`)." }],
+    });
+    expect(h.cancelCalls).toContain("job-born");
+    const after = await h.fleetTool({ op: "status" });
+    expect(fleetStates(after)[0]).toBe("parado");
+  });
+
+  test("completed tardio depois do stop: alvo fica parado, nunca entregue", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await planAB(h, fx);
+    const input = { agent: "task", task: `Project root: ${fx.alpha}\nTardio` };
+    const call = await h.toolCall("task", input);
+    expect(call.blocked).toBe(false);
+    await h.fleetTool({ op: "stop", project: "proj-alpha-zx1" });
+    h.lifecycle({ id: "agent-late", agent: "task", status: "started", parentToolCallId: call.id, index: 0 });
+    h.lifecycle({ id: "agent-late", agent: "task", status: "completed", parentToolCallId: call.id, index: 0 });
+    const status = await h.fleetTool({ op: "status" });
+    expect(fleetStates(status)[0]).toBe("parado");
+    expect(status.text).toContain("estado: parado");
+  });
+
+  test("unknown com snapshot rodando é tratado como running no stop e barra plano novo", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await planAB(h, fx);
+    const input = { agent: "task", task: `Project root: ${fx.alpha}\nSem started` };
+    const call = await h.toolCall("task", input);
+    expect(call.blocked).toBe(false);
+    await h.toolResultFleet("task", call.id, {
+      input,
+      content: [{ type: "text", text: "Spawned agent `agent-u` (job `job-u`)." }],
+    });
+    h.setRunningJobs([{ id: "job-u", agentId: "agent-u" }]);
+    const refusedPlan = await planAB(h, fx);
+    expect(refusedPlan.isError).toBe(true);
+    expect(refusedPlan.text).toContain("rodando");
+    const stopped = await h.fleetTool({ op: "stop", project: "proj-alpha-zx1" });
+    expect(stopped.isError).toBe(false);
+    expect(h.cancelCalls).toContain("job-u");
+    expect(fleetStates(await h.fleetTool({ op: "status" }))[0]).toBe("parado");
+  });
+
+  test("unknown sem evidência alguma é listado no stop como desconhecido", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await planAB(h, fx);
+    const input = { agent: "task", task: `Project root: ${fx.alpha}\nSem evidencia` };
+    const call = await h.toolCall("task", input);
+    expect(call.blocked).toBe(false);
+    await h.toolResultFleet("task", call.id, { input, content: [], details: {} });
+    const stopped = await h.fleetTool({ op: "stop", project: "proj-alpha-zx1" });
+    expect(stopped.isError).toBe(true);
+    expect(stopped.text).toContain("desconhecido");
+    expect(stopped.text).toContain("não parou");
+    expect(fleetStates(await h.fleetTool({ op: "status" }))[0]).toBe("desconhecido");
+  });
+
+  test("formato real do host: progress pending vira unknown com job=id até o started chegar", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await planAB(h, fx);
+    const input = { agent: "task", task: `Project root: ${fx.alpha}\nFormato real` };
+    const call = await h.toolCall("task", input);
+    expect(call.blocked).toBe(false);
+    await h.toolResultFleet("task", call.id, {
+      input,
+      content: [],
+      details: {
+        progress: [{ index: 0, id: "agent-real-1", agent: "task", status: "pending" }],
+        async: { state: "running", jobId: "agent-real-1" },
+      },
+    });
+    const during = await h.fleetTool({ op: "status" });
+    expect(fleetStates(during)[0]).toBe("desconhecido");
+    const firstAgents = recordOf((during.details.targets as unknown[])[0])?.agents as unknown[];
+    expect(recordOf(firstAgents[0])?.id).toBe("agent-real-1");
+    expect(recordOf(firstAgents[0])?.jobId).toBe("agent-real-1");
+    expect(recordOf(firstAgents[0])?.status).toBe("unknown");
+    h.setRunningJobs([
+      { id: "agent-real-1", type: "task", status: "running", agentId: "agent-real-1", ownerId: "session-a" },
+    ]);
+    const refusedPlan = await planAB(h, fx);
+    expect(refusedPlan.isError).toBe(true);
+    expect(refusedPlan.text).toContain("rodando");
+    const stopped = await h.fleetTool({ op: "stop", project: "proj-alpha-zx1" });
+    expect(stopped.isError).toBe(false);
+    expect(h.cancelCalls).toContain("agent-real-1");
+    const after = await h.fleetTool({ op: "status" });
+    expect(fleetStates(after)[0]).toBe("parado");
+    expect(after.text).toContain("(job agent-real-1, parado)");
+    expect(after.text).not.toContain("falhou");
+  });
+
+  test("troca de alvo com Verdict armado é recusada já no ack: unknown com snapshot rodando conta como rodando", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    h.setHealthResponder("verdict:health", (payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: fx.alpha,
+      pinned: false,
+    }));
+    await planAB(h, fx);
+    const input = { agent: "task", task: `Project root: ${fx.alpha}\nAck real` };
+    const call = await h.toolCall("task", input);
+    expect(call.blocked).toBe(false);
+    await h.toolResultFleet("task", call.id, {
+      input,
+      content: [],
+      details: {
+        progress: [{ index: 0, id: "agent-real-1", agent: "task", status: "pending" }],
+        async: { state: "running", jobId: "agent-real-1" },
+      },
+    });
+    // Before `started`, the agent is still `unknown` locally, but the host snapshot shows it running.
+    expect(fleetStates(await h.fleetTool({ op: "status" }))[0]).toBe("desconhecido");
+    h.setRunningJobs([
+      { id: "agent-real-1", type: "task", status: "running", agentId: "agent-real-1", ownerId: "session-a" },
+    ]);
+    expect(fleetStates(await h.fleetTool({ op: "status" }))[0]).toBe("rodando");
+    const refused = await h.toolCall("task", { agent: "task", task: `Project root: ${fx.meuProjeto}\nTrocar` });
+    expect(refused.blocked).toBe(true);
+    expect(refused.reason).toContain("rodando");
+    h.lifecycle({ id: "agent-real-1", agent: "task", status: "started", parentToolCallId: call.id, index: 0 });
+    h.lifecycle({ id: "agent-real-1", agent: "task", status: "completed", parentToolCallId: call.id, index: 0 });
+    h.setRunningJobs([]);
+    const allowed = await h.toolCall("task", { agent: "task", task: `Project root: ${fx.meuProjeto}\nTrocar` });
+    expect(allowed.blocked).toBe(false);
+  });
+
+  test("task sem Project root com alvo parado: raiz ativa parada recusa, ativa livre passa, sem saúde pede a linha", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await planAB(h, fx);
+    await runTask(h, fx.alpha, "agent-a1", "job-a1", "completed");
+    await runTask(h, fx.meuProjeto, "agent-b1", "job-b1", "completed");
+    await h.fleetTool({ op: "stop", project: "proj-alpha-zx1" });
+    const healthFor = (root: string) => (payload: Record<string, unknown>) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root,
+      pinned: false,
+    });
+    h.setHealthResponder("verdict:health", healthFor(fx.alpha));
+    const rootless = await h.toolCall("task", { agent: "task", task: "sem raiz" });
+    expect(rootless.blocked).toBe(true);
+    expect(rootless.reason).toContain("parado");
+    const verifierRootless = await h.toolCall("task", { agent: "verifier", task: "revisa" });
+    expect(verifierRootless.blocked).toBe(true);
+    const verifierStopped = await h.toolCall("task", { agent: "verifier", task: `Project root: ${fx.alpha}\nrevisa` });
+    expect(verifierStopped.blocked).toBe(true);
+    expect(verifierStopped.reason).toContain("parado");
+    h.setHealthResponder("verdict:health", healthFor(fx.meuProjeto));
+    const free = await h.toolCall("task", { agent: "task", task: "sem raiz" });
+    expect(free.blocked).toBe(false);
+    h.setHealthResponder("verdict:health", (payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "bogus",
+      root: null,
+      pinned: false,
+    }));
+    const unknown = await h.toolCall("task", { agent: "task", task: "sem raiz" });
+    expect(unknown.blocked).toBe(true);
+    expect(unknown.reason).toContain("Project root:");
+  });
+
+  test("/maestro stop com once não desarma o modo", async () => {
+    const fx = makeProjectsFixture();
+    const h = harness({ cwd: fx.vault });
+    maestroExtension(h.pi);
+    await h.start();
+    await h.arm("once");
+    await planAB(h, fx);
+    await runTask(h, fx.alpha, "agent-a1", "job-a1", null);
+    await h.command("maestro", "stop");
+    expect(h.cancelCalls).toEqual(["job-a1"]);
+    expect((await h.toolCall("bash", { command: "x" })).blocked).toBe(true);
+    h.lifecycle({ id: "agent-a1", agent: "task", status: "completed" });
+  });
+
+  test("write em agent:// de alvo parado (inclusive all) é recusado como o task", async () => {
+    const fx = makeProjectsFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    await planAB(h, fx);
+    await runTask(h, fx.alpha, "agent-a1", "job-a1", "completed");
+    await runTask(h, fx.meuProjeto, "agent-b1", "job-b1", "completed");
+    await h.fleetTool({ op: "stop", project: "proj-alpha-zx1" });
+    const resume = await h.toolCall("write", { path: "agent://agent-a1", content: "continua" });
+    expect(resume.blocked).toBe(true);
+    expect(resume.reason).toContain("parado");
+    const broadcast = await h.toolCall("write", { path: "agent://all", content: "continua" });
+    expect(broadcast.blocked).toBe(true);
+    expect(broadcast.reason).toContain("parado");
+    const other = await h.toolCall("write", { path: "agent://agent-b1", content: "continua" });
+    expect(other.blocked).toBe(false);
+    const foreign = await h.toolCall("write", { path: "agent://peer-qualquer", content: "oi" });
+    expect(foreign.blocked).toBe(false);
+  });
+});
+
+describe("maestro_git: verdict roots", () => {
+  const samePathLoose = (left: string, right: string): boolean =>
+    fwd(left).toLowerCase() === fwd(right).toLowerCase();
+
+  test("subpasta acompanhada pendente bloqueia o commit mesmo com a raiz do repo clean", async () => {
+    const repo = makeRepo();
+    const sub = path.join(repo, "packages", "app");
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, "code.ts"), "export const x = 1;\n", "utf8");
+    const h = await armedHarness({ cwd: repo });
+    h.setHealthResponder("verdict:health", (payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: sub,
+      pinned: true,
+      roots: [{ root: sub, state: "active" }],
+    }));
+    h.setVerdictResponder((payload) => {
+      const root = typeof payload.root === "string" ? payload.root : "";
+      if (samePathLoose(root, sub)) {
+        return { version: 1, sessionId: payload.sessionId, mode: "on", root: sub, pinned: true, result: "pending", reason: "stub sub pendente", mainReview: false };
+      }
+      return { version: 1, sessionId: payload.sessionId, mode: "on", root: root || null, pinned: false, result: "clean", reason: "", mainReview: false };
+    });
+    const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
+    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["packages/app/code.ts"], message: "sub" });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("pending");
+    expect(h.confirmCalls.length).toBe(0);
+    expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
+  });
+
+  test("subpasta verificada: paths aprovados da subpasta entram na conferência do commit", async () => {
+    const repo = makeRepo();
+    const sub = path.join(repo, "packages", "app");
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, "code.ts"), "export const x = 1;\n", "utf8");
+    const h = await armedHarness({ cwd: repo });
+    h.setHealthResponder("verdict:health", (payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: sub,
+      pinned: true,
+      roots: [{ root: sub, state: "active" }],
+    }));
+    h.setVerdictResponder((payload) => {
+      const root = typeof payload.root === "string" ? payload.root : "";
+      if (samePathLoose(root, sub)) {
+        return { version: 1, sessionId: payload.sessionId, mode: "on", root: sub, pinned: true, result: "verified", reason: "", mainReview: false, paths: ["code.ts"] };
+      }
+      return { version: 1, sessionId: payload.sessionId, mode: "on", root: root || null, pinned: false, result: "clean", reason: "", mainReview: false };
+    });
+    const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
+    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["packages/app/code.ts"], message: "sub ok" });
+    expect(result.isError).toBe(false);
+    expect(result.text).not.toContain("fora da revisão");
+    expect(h.confirmCalls.length).toBe(1);
+    expect(h.selectCalls.length).toBe(0);
+    expect(git(repo, ["rev-parse", "HEAD"]).stdout).not.toBe(headBefore);
+  });
+
+  test("raiz acompanhada contém o repositório: verificada por ela, o commit segue", async () => {
+    const repo = makeRepo();
+    const parent = path.dirname(repo);
+    fs.writeFileSync(path.join(repo, "code.ts"), "export const x = 1;\n", "utf8");
+    const h = await armedHarness({ cwd: repo });
+    h.setHealthResponder("verdict:health", (payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: parent,
+      pinned: true,
+      roots: [{ root: parent, state: "active" }],
+    }));
+    h.setVerdictResponder((payload) => {
+      const root = typeof payload.root === "string" ? payload.root : "";
+      if (samePathLoose(root, parent)) {
+        return {
+          version: 1,
+          sessionId: payload.sessionId,
+          mode: "on",
+          root: parent,
+          pinned: true,
+          result: "verified",
+          reason: "",
+          mainReview: false,
+          paths: [`${path.basename(repo)}/code.ts`],
+        };
+      }
+      return { version: 1, sessionId: payload.sessionId, mode: "on", root: root || null, pinned: false, result: "clean", reason: "", mainReview: false };
+    });
+    const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
+    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["code.ts"], message: "contida" });
+    expect(result.isError).toBe(false);
+    expect(h.selectCalls.length).toBe(0);
+    expect(git(repo, ["rev-parse", "HEAD"]).stdout).not.toBe(headBefore);
+  });
+
+  test("verdict antigo sem roots no health: consulta sem root, como na etapa 8", async () => {
+    const repo = makeRepo();
+    fs.writeFileSync(path.join(repo, "code.ts"), "export const x = 1;\n", "utf8");
+    const h = await armedHarness({ cwd: repo });
+    const queriedRoots: unknown[] = [];
+    h.setHealthResponder("verdict:health", (payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: repo,
+      pinned: true,
+    }));
+    h.setVerdictResponder((payload) => {
+      queriedRoots.push(payload.root);
+      return { version: 1, sessionId: payload.sessionId, mode: "on", root: repo, pinned: true, result: "verified", reason: "", mainReview: false, paths: ["code.ts"] };
+    });
+    const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
+    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["code.ts"], message: "antigo" });
+    expect(result.isError).toBe(false);
+    expect(git(repo, ["rev-parse", "HEAD"]).stdout).not.toBe(headBefore);
+    expect(queriedRoots.length).toBeGreaterThan(0);
+    expect(queriedRoots.every((root) => root === undefined)).toBe(true);
+  });
+});
+
 describe("composition with the real Verdict", () => {
   const verdictPath = path.resolve(import.meta.dir, "../../omp-verdict/extensions/verdict.ts");
 
-  async function composed(order: "maestro-first" | "verdict-first") {
-    const vault = makeVault();
+  async function composed(
+    order: "maestro-first" | "verdict-first",
+    opts: { cwd?: string; verdictFolder?: string | null; chainToolCallInput?: boolean } = {},
+  ) {
+    const vault = opts.cwd ?? makeVault();
     const repo = makeRepo();
     fs.writeFileSync(path.join(repo, "code.ts"), "export const a = 1;\n", "utf8");
-    const h = harness({ cwd: vault });
+    const h = harness({ cwd: vault, chainToolCallInput: opts.chainToolCallInput });
     // Runtime-selected optional module: a static import would fail the whole suite on
     // machines without omp-verdict, while this test must skip instead.
     const verdictModule: unknown = await import(pathToFileURL(verdictPath).href);
@@ -2433,8 +4185,175 @@ describe("composition with the real Verdict", () => {
     }
     await h.start();
     await h.command("maestro", "on");
-    await h.command("verdict", `on "${repo}"`);
+    const folder = opts.verdictFolder === undefined ? repo : opts.verdictFolder;
+    await h.command("verdict", folder === null ? "on" : `on "${folder}"`);
     return { h, repo, vault };
+  }
+
+  /** Runs the chained before_agent_start handlers in registration order, as the host does. */
+  async function chainPrompt(h: { handlers: Map<string, Handler[]>; ctx: unknown }, prompt: string): Promise<string> {
+    let blocks: string[] = ["BASE"];
+    for (const handler of h.handlers.get("before_agent_start") ?? []) {
+      const result = recordOf(await handler({ prompt, systemPrompt: blocks }, h.ctx));
+      const next = result?.systemPrompt;
+      if (Array.isArray(next)) blocks = next.filter((block): block is string => typeof block === "string");
+    }
+    return blocks.join("\n");
+  }
+
+  function queryOne(h: { queryBus: (sid: string) => unknown[] }): Record<string, unknown> {
+    const responses = h.queryBus("session-a");
+    expect(responses.length).toBe(1);
+    return recordOf(responses[0]) ?? {};
+  }
+
+  type ComposedHarness = {
+    pi: ExtensionAPI;
+    lifecycle: (payload: unknown) => void;
+    toolCall: (
+      toolName: string,
+      input: unknown,
+      over?: { ctx?: unknown; id?: string; parentToolCallId?: string },
+    ) => Promise<{ blocked: boolean; id: string; reason: string; input: unknown }>;
+    toolResult: (toolName: string, id: string, ctx?: unknown, isError?: boolean) => Promise<void>;
+    toolResultFleet: (
+      toolName: string,
+      id: string,
+      result: { input?: unknown; content?: unknown; details?: unknown; isError?: boolean },
+      ctx?: unknown,
+    ) => Promise<void>;
+    queryBus: (sid: string, root?: string) => unknown[];
+  };
+
+  const emitSubagentEvent = (h: ComposedHarness, id: string, event: unknown): void => {
+    const bus: { emit: (channel: string, data: unknown) => void } = h.pi.events;
+    bus.emit("task:subagent:event", { id, event });
+  };
+
+  /** Executor write as the host delivers it: bus calls around the real write, attributed by the issuing message. */
+  function simulateExecutorWrite(
+    h: ComposedHarness,
+    agentId: string,
+    file: string,
+    content: string,
+  ): void {
+    emitSubagentEvent(h, agentId, {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        provider: "test",
+        model: "openai",
+        content: [{ type: "toolCall", id: `${agentId}-write`, name: "write", arguments: { path: file, content } }],
+      },
+    });
+    fs.writeFileSync(file, content, "utf8");
+    emitSubagentEvent(h, agentId, {
+      type: "tool_execution_end",
+      toolName: "write",
+      toolCallId: `${agentId}-write`,
+      isError: false,
+    });
+  }
+
+  /** Verifier receipt as the host delivers it: bus calls only, approval bound to the declared write content. */
+  function deliverVerifierReceipt(
+    h: ComposedHarness,
+    parentCallId: string,
+    reviewId: string,
+    receiptPath: string,
+    revision: string,
+  ): void {
+    h.lifecycle({ id: reviewId, agent: "verifier", status: "started", parentToolCallId: parentCallId, index: 0 });
+    emitSubagentEvent(h, reviewId, {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        provider: "anthropic",
+        model: "claude-opus-5",
+        content: [
+          {
+            type: "toolCall",
+            id: `${reviewId}-receipt`,
+            name: "write",
+            arguments: {
+              path: receiptPath,
+              content: `${JSON.stringify({ revision, verdict: "pass", checks: ["bun test: 1 pass"] })}\n`,
+            },
+          },
+        ],
+      },
+    });
+    emitSubagentEvent(h, reviewId, {
+      type: "tool_execution_end",
+      toolName: "write",
+      toolCallId: `${reviewId}-receipt`,
+      isError: false,
+    });
+    h.lifecycle({ id: reviewId, agent: "verifier", status: "completed", parentToolCallId: parentCallId, index: 0 });
+  }
+
+  /** Executor task settled: attributed write landed and the subagent lifecycle completed. */
+  async function runExecutor(
+    h: ComposedHarness,
+    repo: string,
+    label: string,
+    file: string,
+    content: string,
+  ): Promise<void> {
+    const taskText = `Project root: ${repo}\nEditar ${label}`;
+    const task = await h.toolCall("task", { agent: "task", task: taskText });
+    expect(task.blocked, label).toBe(false);
+    const agentId = `exec-${label}`;
+    h.lifecycle({ id: agentId, agent: "task", status: "started", parentToolCallId: task.id, index: 0 });
+    await h.toolResultFleet("task", task.id, {
+      input: { agent: "task", task: taskText },
+      content: [{ type: "text", text: `Spawned agent \`${agentId}\` (job \`job-${label}\`).` }],
+    });
+    simulateExecutorWrite(h, agentId, path.join(repo, file), content);
+    h.lifecycle({ id: agentId, agent: "task", status: "completed", parentToolCallId: task.id, index: 0 });
+  }
+
+  /** Bare delegation that only moves the pinned root (parks the previous one, restores the target). */
+  async function switchRoot(h: ComposedHarness, repo: string, label: string): Promise<void> {
+    const call = await h.toolCall("task", { agent: "task", task: `Project root: ${repo}\n${label}` });
+    expect(call.blocked, label).toBe(false);
+  }
+
+  /** Verifier receipt for the root's current revision; asserts the per-root query turns `verified`. */
+  async function verifyRoot(
+    h: ComposedHarness,
+    vault: string,
+    repo: string,
+    label: string,
+    expectedPaths: string[] | null,
+  ): Promise<void> {
+    const review = await h.toolCall("task", { agent: "verifier", task: `Project root: ${repo}\nRevisar ${label}` });
+    expect(review.blocked, label).toBe(false);
+    await h.toolResult("task", review.id);
+    const stateDir = path.join(vault, ".omp", "verdict", "sessions", "session-a");
+    const revision = String(recordOf(JSON.parse(fs.readFileSync(path.join(stateDir, "current.json"), "utf8")))?.revision ?? "");
+    expect(revision, label).not.toBe("");
+    deliverVerifierReceipt(h, review.id, `review-${label}`, path.join(stateDir, "receipt.json"), revision);
+    const q = h.queryBus("session-a", repo).map(recordOf);
+    expect(q.length, label).toBe(1);
+    expect(q[0]?.result, label).toBe("verified");
+    expect(fwd(String(q[0]?.root)), label).toBe(fwd(repo));
+    if (expectedPaths) expect(q[0]?.paths, label).toEqual(expectedPaths);
+  }
+
+  /** One fleet target settled in-turn: executor task, attributed write, verifier receipt, per-root `verified`. */
+  async function approveRoot(
+    h: ComposedHarness,
+    vault: string,
+    repo: string,
+    label: string,
+  ): Promise<void> {
+    await runExecutor(h, repo, label, "code.ts", `export const x = "${label}";\n`);
+    const pending = h.queryBus("session-a", repo).map(recordOf);
+    expect(pending.length, label).toBe(1);
+    expect(pending[0]?.result, label).toBe("pending");
+    expect(Number(pending[0]?.changes), label).toBeGreaterThan(0);
+    await verifyRoot(h, vault, repo, label, ["code.ts"]);
   }
 
   test.skipIf(!fs.existsSync(verdictPath))("both protocols chain in either load order", async () => {
@@ -2454,6 +4373,28 @@ describe("composition with the real Verdict", () => {
     }
   }, 30000);
 
+  test.skipIf(!fs.existsSync(verdictPath))("health answers for the same session in either load order: maestro root null, verdict root pinned", async () => {
+    for (const order of ["maestro-first", "verdict-first"] as const) {
+      const { h, repo } = await composed(order);
+      const mine = h.healthBus("maestro:health", "session-a").map(recordOf);
+      expect(mine.length, order).toBe(1);
+      expect(mine[0]?.version, order).toBe(1);
+      expect(mine[0]?.sessionId, order).toBe("session-a");
+      expect(mine[0]?.mode, order).toBe("on");
+      expect(mine[0]?.root, order).toBeNull();
+      expect(mine[0]?.pinned, order).toBe(false);
+      const theirs = h.healthBus("verdict:health", "session-a").map(recordOf);
+      expect(theirs.length, order).toBe(1);
+      expect(theirs[0]?.version, order).toBe(1);
+      expect(theirs[0]?.sessionId, order).toBe("session-a");
+      expect(theirs[0]?.mode, order).toBe("on");
+      expect(fwd(String(theirs[0]?.root)), order).toBe(fwd(repo));
+      expect(theirs[0]?.pinned, order).toBe(true);
+      expect(h.healthBus("maestro:health", "outra-sessao"), order).toEqual([]);
+      expect(h.healthBus("verdict:health", "outra-sessao"), order).toEqual([]);
+    }
+  }, 30000);
+
   test.skipIf(!fs.existsSync(verdictPath))("a maestro-blocked code write creates no verdict change; task passes", async () => {
     for (const order of ["maestro-first", "verdict-first"] as const) {
       const { h, repo } = await composed(order);
@@ -2470,7 +4411,8 @@ describe("composition with the real Verdict", () => {
   test.skipIf(!fs.existsSync(verdictPath))("real Verdict: a change during confirmation makes the re-query answer pending and aborts", async () => {
     const { h, repo } = await composed("maestro-first");
     // Clean repo: the question shows with the "sem aprovação" warning;
-    // writing to the repo during it must flip the re-query to pending.
+    // an unattributed write during it has no confirmed author and no single technical review was
+    // requested yet, so the re-query stays pending (the review may still be requested at turn end).
     expect(git(repo, ["add", "code.ts"]).code).toBe(0);
     expect(git(repo, ["commit", "-m", "add code"]).code).toBe(0);
     h.setConfirmHook(() => {
@@ -2480,6 +4422,370 @@ describe("composition with the real Verdict", () => {
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["code.ts"], message: "work" });
     expect(result.isError).toBe(true);
     expect(result.text).toContain("pending");
+    expect(result.text).toContain("Nothing was executed");
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   }, 30000);
+
+  test.skipIf(!fs.existsSync(verdictPath))("name-only prompt in the vault: the suggestion becomes the pinned root via the task line, and the executor edit is swept in that project with no question", async () => {
+    for (const order of ["maestro-first", "verdict-first"] as const) {
+      const fx = makeProjectsFixture();
+      const { h } = await composed(order, { cwd: fx.vault, verdictFolder: null });
+      const prompt = "continue o proj-alpha-zx1";
+      expect(prompt, order).not.toContain(fx.alpha);
+      expect(prompt, order).not.toContain(fx.vault);
+      const joined = await chainPrompt(h, prompt);
+      expect(joined, order).toContain("VERDICT GATE ACTIVE");
+      expect(joined, order).toContain("MAESTRO ACTIVE");
+      expect(joined, order).toContain(`Project root: ${fx.alpha}`);
+      expect(joined, order).not.toContain(`Project root: ${fx.vault}`);
+
+      const bare = await h.toolCall("task", { agent: "task", task: "Editar o projeto" });
+      expect(bare.blocked, order).toBe(true);
+      expect(bare.reason, order).toContain("Project root:");
+      let q = queryOne(h);
+      expect(q.root, order).toBeNull();
+      expect(q.pinned, order).toBe(false);
+
+      const task = await h.toolCall("task", { agent: "task", task: `Project root: ${fx.alpha}\nEditar secret.txt` });
+      expect(task.blocked, order).toBe(false);
+      q = queryOne(h);
+      expect(q.version, order).toBe(1);
+      expect(q.sessionId, order).toBe("session-a");
+      expect(fwd(String(q.root)), order).toBe(fwd(fx.alpha));
+      expect(q.pinned, order).toBe(true);
+      expect(q.changes, order).toBe(0);
+
+      const subCtx = h.makeCtx({ agentKind: "sub", cwd: fx.alpha, parentId: "session-a" });
+      const edit = await h.toolCall("write", { path: path.join(fx.alpha, "secret.txt"), content: "editado\n" }, { ctx: subCtx });
+      expect(edit.blocked, order).toBe(false);
+      // toolCall runs only the handlers; the fs write is the executed tool's effect, swept by the next query.
+      fs.appendFileSync(path.join(fx.alpha, "secret.txt"), "editado pelo executor\n", "utf8");
+      q = queryOne(h);
+      expect(fwd(String(q.root)), order).toBe(fwd(fx.alpha));
+      expect(q.pinned, order).toBe(true);
+      const swept = Number(q.changes);
+      expect(swept, order).toBeGreaterThan(0);
+
+      fs.writeFileSync(path.join(fx.vault, "nota.md"), "nota\n", "utf8");
+      q = queryOne(h);
+      expect(Number(q.changes), order).toBe(swept);
+      expect(h.confirmCalls.length, order).toBe(0);
+      expect(h.selectCalls.length, order).toBe(0);
+    }
+  }, 30000);
+
+  test.skipIf(!fs.existsSync(verdictPath))("manually pinned destination is not replaced by a divergent name-only candidate", async () => {
+    for (const order of ["maestro-first", "verdict-first"] as const) {
+      const fx = makeProjectsFixture();
+      const { h, repo } = await composed(order, { cwd: fx.vault });
+      const joined = await chainPrompt(h, "continue o proj-alpha-zx1");
+      expect(joined, order).toContain("already pinned");
+      expect(joined, order).toContain(repo);
+      expect(joined, order).not.toContain(`Project root: ${fx.alpha}`);
+      const located = await h.locateTool({ name: "proj-alpha-zx1" });
+      expect(located.text, order).toContain("already pinned");
+      expect(located.text, order).not.toContain(`Project root: ${fx.alpha}`);
+      const task = await h.toolCall("task", { agent: "task", task: "Trabalhar no destino fixado" });
+      expect(task.blocked, order).toBe(false);
+      const q = queryOne(h);
+      expect(fwd(String(q.root)), order).toBe(fwd(repo));
+      expect(q.pinned, order).toBe(true);
+      expect(h.confirmCalls.length, order).toBe(0);
+      expect(h.selectCalls.length, order).toBe(0);
+    }
+  }, 30000);
+
+  test.skipIf(!fs.existsSync(verdictPath))("mixed verifier + marked executor batch is refused before dispatch in either load order and either input-delivery model", async () => {
+    for (const order of ["maestro-first", "verdict-first"] as const) {
+      for (const chained of [true, false]) {
+        const { h, repo } = await composed(order, { verdictFolder: null, chainToolCallInput: chained });
+        const input = {
+          context: "round background",
+          wake: "each" as const,
+          tasks: [
+            { name: "Scan", task: `Project root: ${repo}\nMaestro route: bulk-read\nMap the repo.`, solutionSpace: "open" },
+            { name: "Verify", agent: "verifier", task: `Project root: ${repo}\nReview the current change.`, solutionSpace: "open" },
+          ],
+        };
+        const result = await h.toolCall("task", input);
+        const label = `${order} chained=${chained}`;
+        expect(result.blocked, label).toBe(true);
+        expect(result.reason, label).toContain("separate task call");
+      }
+    }
+  }, 60000);
+
+  test.skipIf(!fs.existsSync(verdictPath))("pure routed executor batch and lone verifier compose in either load order and either input-delivery model", async () => {
+    for (const order of ["maestro-first", "verdict-first"] as const) {
+      for (const chained of [true, false]) {
+        const { h, repo } = await composed(order, { chainToolCallInput: chained });
+        fs.writeFileSync(path.join(repo, "ref-modelo.ts"), "export const m = 1;\n", "utf8");
+        const bulkTask = `Project root: ${repo}\nMaestro route: bulk-read\nMap the repo for the focused question.`;
+        const genTask = `Project root: ${repo}\nMaestro route: code-write\nReference: ref-modelo.ts\nGenerate following the reference.`;
+        const batch = await h.toolCall("task", {
+          context: "round background",
+          wake: "each" as const,
+          tasks: [
+            { name: "Scan", task: bulkTask, solutionSpace: "open" },
+            { name: "Gen", task: genTask, solutionSpace: "given" },
+          ],
+        });
+        const label = `${order} chained=${chained}`;
+        expect(batch.blocked, label).toBe(false);
+        const items = Array.isArray(recordOf(batch.input)?.tasks) ? (recordOf(batch.input)?.tasks as unknown[]) : [];
+        expect(recordOf(items[0])?.agent, label).toBe("scout");
+        expect(recordOf(items[0])?.task, label).toBe(bulkTask);
+        expect(recordOf(items[1])?.agent, label).toBe("sonic");
+        expect(recordOf(items[1])?.task, label).toBe(genTask);
+        const q = queryOne(h);
+        expect(fwd(String(q.root)), label).toBe(fwd(repo));
+        expect(q.pinned, label).toBe(true);
+
+        const lone = await h.toolCall("task", { agent: "verifier", task: `Project root: ${repo}\nReview the current change.` });
+        expect(lone.blocked, label).toBe(false);
+        const loneOut = recordOf(lone.input);
+        expect(loneOut?.agent, label).toBe("verifier");
+        expect(String(loneOut?.task ?? ""), label).toContain("Verdict owner:");
+      }
+    }
+  }, 60000);
+
+  test.skipIf(!fs.existsSync(verdictPath))("once with an unattributed change: pending until the single technical review is solicited at turn end, publishing barred, terminal once the second stop disarms without asking the user", async () => {
+    for (const order of ["maestro-first", "verdict-first"] as const) {
+      const { h, repo } = await composed(order);
+      await h.command("maestro", "once");
+      const delegated = await h.toolCall("task", { agent: "task", task: "work" });
+      expect(delegated.blocked, order).toBe(false);
+      await h.toolResult("task", delegated.id);
+      fs.appendFileSync(path.join(repo, "code.ts"), "externo\n", "utf8");
+      let q = queryOne(h);
+      expect(q.result, order).toBe("pending");
+      expect(fwd(String(q.root)), order).toBe(fwd(repo));
+      expect(q.pinned, order).toBe(true);
+      expect(Number(q.changes), order).toBeGreaterThan(0);
+
+      const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
+      const publish = await h.gitTool({ op: "commit", cwd: repo, paths: ["code.ts"], message: "work" });
+      expect(publish.isError, order).toBe(true);
+      expect(publish.text, order).toContain("pending");
+      expect(publish.text, order).toContain("nothing was asked or executed");
+      expect(git(repo, ["rev-parse", "HEAD"]).stdout, order).toBe(headBefore);
+
+      // First stop: the single technical review goes back to the model, never to a human dialog.
+      let questions = h.confirmCalls.length + h.selectCalls.length;
+      await h.stop();
+      expect(h.confirmCalls.length + h.selectCalls.length, order).toBe(questions);
+      // Second stop: terminal unverified, no insistence; once sees it settled and disarms.
+      questions = h.confirmCalls.length + h.selectCalls.length;
+      await h.stop();
+      expect(h.confirmCalls.length + h.selectCalls.length, order).toBe(questions);
+      q = queryOne(h);
+      expect(q.result, order).toBe("unverified");
+      const after = await h.gitTool({ op: "commit", cwd: repo, paths: ["code.ts"], message: "work" });
+      expect(after.isError, order).toBe(true);
+      expect(after.text, order).toContain("off");
+      const next = await h.toolCall("task", { agent: "task", task: "continuar" });
+      expect(next.blocked, order).toBe(false);
+    }
+  }, 30000);
+
+  // Written for the multi-root Verdict contract (verdict:query with `root`, pinnedBy,
+  // verdict:health roots): A reaches `verified`, B stays `pending` -- publishing follows
+  // per root.
+  test.skipIf(!fs.existsSync(verdictPath))("fleet por raiz: commit em A aprovada segue e em B pendente é recusado, nas duas ordens", async () => {
+    for (const order of ["maestro-first", "verdict-first"] as const) {
+      const vault = makeVault();
+      const repoA = makeRepo();
+      const repoB = makeRepo();
+      for (const repo of [repoA, repoB]) fs.writeFileSync(path.join(repo, "code.ts"), "export const x = 1;\n", "utf8");
+      const { h } = await composed(order, { cwd: vault, verdictFolder: null });
+      const plan = await h.fleetTool({
+        op: "plan",
+        targets: [
+          { project: repoA, goal: "aprovada" },
+          { project: repoB, goal: "pendente" },
+        ],
+      });
+      expect(plan.isError, order).toBe(false);
+
+      // A: attributed executor change, then the single technical review settles it.
+      await approveRoot(h, vault, repoA, "A");
+      await h.stop();
+      const qA = h.queryBus("session-a", repoA).map(recordOf);
+      expect(qA.length, order).toBe(1);
+      expect(qA[0]?.result, order).toBe("verified");
+      expect(fwd(String(qA[0]?.root)), order).toBe(fwd(repoA));
+
+      // B: change with no confirmed author after its root is tracked -- pending.
+      const taskB = await h.toolCall("task", { agent: "task", task: `Project root: ${repoB}\nEditar B` });
+      expect(taskB.blocked, order).toBe(false);
+      fs.appendFileSync(path.join(repoB, "code.ts"), "externo\n", "utf8");
+      const qB = h.queryBus("session-a", repoB).map(recordOf);
+      expect(qB.length, order).toBe(1);
+      expect(qB[0]?.result, order).toBe("pending");
+      expect(fwd(String(qB[0]?.root)), order).toBe(fwd(repoB));
+
+      const headA = git(repoA, ["rev-parse", "HEAD"]).stdout;
+      const headB = git(repoB, ["rev-parse", "HEAD"]).stdout;
+      const questions = h.confirmCalls.length + h.selectCalls.length;
+      const commitA = await h.gitTool({ op: "commit", cwd: repoA, paths: ["code.ts"], message: "a" });
+      expect(commitA.isError, order).toBe(false);
+      expect(git(repoA, ["rev-parse", "HEAD"]).stdout, order).not.toBe(headA);
+      const commitB = await h.gitTool({ op: "commit", cwd: repoB, paths: ["code.ts"], message: "b" });
+      expect(commitB.isError, order).toBe(true);
+      expect(commitB.text, order).toContain("pending");
+      expect(git(repoB, ["rev-parse", "HEAD"]).stdout, order).toBe(headB);
+      // B was refused before any confirmation; only A's question was asked.
+      expect(h.confirmCalls.length + h.selectCalls.length, order).toBe(questions + 1);
+    }
+  }, 60000);
+
+  test.skipIf(!fs.existsSync(verdictPath))("fleet ponta a ponta sem encerrar o turno: plano A+B, task e verifier em A, troca para B sem session_stop, task e verifier em B, commits em A e B aceitos, nas duas ordens", async () => {
+    for (const order of ["maestro-first", "verdict-first"] as const) {
+      const vault = makeVault();
+      const repoA = makeRepo();
+      const repoB = makeRepo();
+      for (const repo of [repoA, repoB]) fs.writeFileSync(path.join(repo, "code.ts"), "export const x = 1;\n", "utf8");
+      const { h } = await composed(order, { cwd: vault, verdictFolder: null });
+      const plan = await h.fleetTool({
+        op: "plan",
+        targets: [
+          { project: repoA, goal: "aprovada" },
+          { project: repoB, goal: "aprovada" },
+        ],
+      });
+      expect(plan.isError, order).toBe(false);
+
+      await approveRoot(h, vault, repoA, "A");
+      // No session_stop between A's receipt approval and the switch: the turn never ended.
+      expect(h.confirmCalls.length + h.selectCalls.length, order).toBe(0);
+      await approveRoot(h, vault, repoB, "B");
+      expect(h.confirmCalls.length + h.selectCalls.length, order).toBe(0);
+
+      const qA = h.queryBus("session-a", repoA).map(recordOf);
+      expect(qA.length, order).toBe(1);
+      expect(qA[0]?.result, order).toBe("verified");
+      expect(qA[0]?.paths, order).toEqual(["code.ts"]);
+
+      const headA = git(repoA, ["rev-parse", "HEAD"]).stdout;
+      const headB = git(repoB, ["rev-parse", "HEAD"]).stdout;
+      const commitA = await h.gitTool({ op: "commit", cwd: repoA, paths: ["code.ts"], message: "a" });
+      expect(commitA.isError, order).toBe(false);
+      expect(git(repoA, ["rev-parse", "HEAD"]).stdout, order).not.toBe(headA);
+      const commitB = await h.gitTool({ op: "commit", cwd: repoB, paths: ["code.ts"], message: "b" });
+      expect(commitB.isError, order).toBe(false);
+      expect(git(repoB, ["rev-parse", "HEAD"]).stdout, order).not.toBe(headB);
+    }
+  }, 60000);
+
+  test.skipIf(!fs.existsSync(verdictPath))("fleet: A muda no disco depois da troca para B; commit em A recusado e em B aceito, nas duas ordens", async () => {
+    for (const order of ["maestro-first", "verdict-first"] as const) {
+      const vault = makeVault();
+      const repoA = makeRepo();
+      const repoB = makeRepo();
+      for (const repo of [repoA, repoB]) fs.writeFileSync(path.join(repo, "code.ts"), "export const x = 1;\n", "utf8");
+      const { h } = await composed(order, { cwd: vault, verdictFolder: null });
+      const plan = await h.fleetTool({
+        op: "plan",
+        targets: [
+          { project: repoA, goal: "aprovada" },
+          { project: repoB, goal: "aprovada" },
+        ],
+      });
+      expect(plan.isError, order).toBe(false);
+
+      await approveRoot(h, vault, repoA, "A");
+      await approveRoot(h, vault, repoB, "B");
+      // Drift on A's disk after the switch: A's approval no longer matches its tree.
+      fs.appendFileSync(path.join(repoA, "code.ts"), "drift externo\n", "utf8");
+      const qA = h.queryBus("session-a", repoA).map(recordOf);
+      expect(qA.length, order).toBe(1);
+      expect(qA[0]?.result, order).not.toBe("verified");
+
+      const headA = git(repoA, ["rev-parse", "HEAD"]).stdout;
+      const headB = git(repoB, ["rev-parse", "HEAD"]).stdout;
+      const commitA = await h.gitTool({ op: "commit", cwd: repoA, paths: ["code.ts"], message: "a" });
+      expect(commitA.isError, order).toBe(true);
+      expect(git(repoA, ["rev-parse", "HEAD"]).stdout, order).toBe(headA);
+      const commitB = await h.gitTool({ op: "commit", cwd: repoB, paths: ["code.ts"], message: "b" });
+      expect(commitB.isError, order).toBe(false);
+      expect(git(repoB, ["rev-parse", "HEAD"]).stdout, order).not.toBe(headB);
+    }
+  }, 60000);
+
+  test.skipIf(!fs.existsSync(verdictPath))("nested: alteração não revisada em pkg/s.ts recusa o commit da raiz e revisada aceita, nas duas ordens de declaração", async () => {
+    for (const order of ["maestro-first", "verdict-first"] as const) {
+      for (const trackOrder of ["root-first", "pkg-first"] as const) {
+        const label = `${order}/${trackOrder}`;
+        const vault = makeVault();
+        const repo = makeRepo();
+        const pkg = path.join(repo, "pkg");
+        fs.mkdirSync(pkg, { recursive: true });
+        fs.writeFileSync(path.join(pkg, "s.ts"), "seed\n", "utf8");
+        const { h } = await composed(order, { cwd: vault, verdictFolder: null });
+
+        if (trackOrder === "root-first") {
+          // R já acompanhada e aprovada: declarar R/pkg resolve para a própria R (sem raiz separada).
+          await approveRoot(h, vault, repo, "R");
+          await runExecutor(h, pkg, "pkg", "s.ts", "export const s = 1;\n");
+        } else {
+          // R/pkg primeiro, R depois: aí sim há duas raízes acompanhadas (pacote guardado pendente).
+          await runExecutor(h, pkg, "pkg", "s.ts", "export const s = 1;\n");
+          await switchRoot(h, repo, "Ativar R");
+        }
+        expect(fwd(String(queryOne(h).root)), label).toBe(fwd(repo));
+
+        const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
+        const questions = h.confirmCalls.length + h.selectCalls.length;
+        const refused = await h.gitTool({ op: "commit", cwd: repo, paths: ["pkg/s.ts"], message: "pkg sem revisão" });
+        expect(refused.isError, label).toBe(true);
+        expect(refused.text, label).toContain("pending");
+        expect(h.confirmCalls.length + h.selectCalls.length, label).toBe(questions);
+        expect(git(repo, ["rev-parse", "HEAD"]).stdout, label).toBe(headBefore);
+
+        // Revisada aceita: na raiz resolvida (root-first) ou na raiz do pacote (pkg-first).
+        if (trackOrder === "root-first") {
+          await verifyRoot(h, vault, repo, "pkgrev", null);
+        } else {
+          await switchRoot(h, pkg, "Aprovar pacote");
+          await verifyRoot(h, vault, pkg, "pkg", ["s.ts"]);
+          await switchRoot(h, repo, "Voltar para R");
+        }
+        const accepted = await h.gitTool({ op: "commit", cwd: repo, paths: ["pkg/s.ts"], message: "pkg aprovado" });
+        expect(accepted.isError, label).toBe(false);
+        expect(git(repo, ["rev-parse", "HEAD"]).stdout, label).not.toBe(headBefore);
+      }
+    }
+  }, 60000);
+
+  test.skipIf(!fs.existsSync(verdictPath))("maestro once: A guardada pendente e B aprovada — permanece armado no stop, nas duas ordens", async () => {
+    for (const order of ["maestro-first", "verdict-first"] as const) {
+      const vault = makeVault();
+      const repoA = makeRepo();
+      const repoB = makeRepo();
+      for (const repo of [repoA, repoB]) fs.writeFileSync(path.join(repo, "code.ts"), "export const x = 1;\n", "utf8");
+      const { h } = await composed(order, { cwd: vault, verdictFolder: null });
+      await h.command("maestro", "once");
+
+      // A: mudança atribuída sem revisão; a troca para B a guarda pendente. B é aprovada.
+      await runExecutor(h, repoA, "A", "code.ts", `export const x = "A";\n`);
+      const qA = h.queryBus("session-a", repoA).map(recordOf);
+      expect(qA.length, order).toBe(1);
+      expect(qA[0]?.result, order).toBe("pending");
+      await approveRoot(h, vault, repoB, "B");
+
+      const stopped = await h.stop();
+      const blocks = stopped.map(recordOf).filter((result) => result?.decision === "block");
+      expect(blocks.length, order).toBeGreaterThan(0);
+      expect(blocks.map((result) => String(result?.reason ?? "")).join("\n"), order).toContain(repoA);
+      // O `once` não desarma como se estivesse tudo aprovado: execução direta segue bloqueada.
+      expect((await h.toolCall("bash", { command: "x" })).blocked, order).toBe(true);
+
+      // Sanidade: aprovando a A guardada, o próximo stop desarma o `once`.
+      await switchRoot(h, repoA, "Aprovar A guardada");
+      await verifyRoot(h, vault, repoA, "A", ["code.ts"]);
+      await h.stop();
+      expect((await h.toolCall("bash", { command: "x" })).blocked, order).toBe(false);
+    }
+  }, 60000);
 });
