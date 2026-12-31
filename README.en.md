@@ -34,15 +34,26 @@ The extension's questions to the user are in Portuguese.
 | Part | Contents |
 |---|---|
 | Coordination | the main agent delegates with `task`, follows up, asks questions and keeps Obsidian notes; shell, code editing and code reading are blocked for it. Exception: if the `verifier` fails because of a provider error and Verdict allows the main agent to review, it may read code and run tests, but not edit |
+| Delegation routing | strict header at the start of a `task` item (`Project root:` plus a `bulk-read`/`code-write` marker). Maestro sets only `agent` (`scout`/`sonic`), never `model` |
 | `maestro_git` | `status`, `diff`, `log`, `branch`, `commit`, `push` and `pr`, with no shell, no `force` and no direct push to `main` or `master` |
 | Commit check | with a Verdict approval, compares the requested files with the approved ones; if any falls outside, you choose between approved only (when there are any), all, or cancel |
 | Push notice | lists the commits not yet published and flags those with no approval record |
 | Subagent barrier | blocks, in their shell, the common Git commands that write, publish or discard work; reading, `git add`, tests and builds stay available |
+| Project discovery | you only name the folder (e.g. "continue OpenRO") and Maestro finds the exact root under the known `Projetos` folders or in the optional local catalog. Each delegation opens with `Project root: <absolute path>`; an ambiguous name is never guessed or asked about |
+| Multi-project fleet | one request across several projects becomes a plan of 2 to 10 targets (`maestro_fleet`), delegated one per root. Follow it with `/maestro fleet` and stop it with `/maestro stop`, deleting nothing; with Verdict armed, one project at a time |
+
+## Local catalog (optional)
+
+Outside the `Projetos` folders, declare projects in the session's `.omp/projects.json` (Maestro never creates that file):
+
+```json
+{"projects":[{"name":"OpenRO","root":"E:/Projetos/OpenRO","aliases":["ro-local"]}]}
+```
 
 ## How it works
 
 1. `/maestro once` turns the mode on.
-2. The main agent splits the request and delegates investigation, code and tests to `task` subagents.
+2. The main agent splits the request and delegates investigation, code and tests to `task` subagents, opening each executor task with the round's `Project root: <absolute directory>` line (one root per round).
 3. With [omp-verdict](https://github.com/bsk-iT/omp-verdict) active, the `verifier` reviews the result.
 4. You confirm the commit, the push and the PR.
 
@@ -67,6 +78,9 @@ The installer copies the extension to `~/.omp/agent/extensions/`, backing up the
 | `/maestro on` | Stays on for the session |
 | `/maestro off` | Turns it off and returns to regular OMP |
 | `/maestro status` | Shows mode, delegations, running jobs and Verdict's state |
+| `/maestro doctor` | Read-only diagnostics in any mode: catalog, discovery, tools and Verdict — changing nothing |
+| `/maestro fleet` | Multi-project fleet status: per target, root, linked agents, state and that root's Verdict |
+| `/maestro stop` | Stops the fleet's agents right away, no confirmation (all of them, or one project's) — deleting and undoing nothing |
 
 To publish through `maestro_git`, use `/maestro on`: the tool only works while Maestro is on, and `once` may disarm before the commit.
 
@@ -75,6 +89,7 @@ To publish through `maestro_git`, use `/maestro on`: the tool only works while M
 - **Not a sandbox.** Scripts, hooks, MCP tools and commands assembled at run time can get past the subagents' Git barrier.
 - **The approval record lives in memory.** After restarting OMP, earlier commits show up in the push as having no approval record.
 - **Repository hooks run** on the commits and pushes you authorize, as in regular Git.
+- **Name discovery is narrow:** known `Projetos` folders only, exact names, no disk sweep. Beyond them, only the local catalog resolves; with no candidate, the main agent continues with destination-independent work.
 
 The [technical reference](docs/REFERENCIA.md), in Portuguese, has the full list of what is allowed, how the commit works and every known limit.
 

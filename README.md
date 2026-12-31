@@ -32,15 +32,26 @@ Pedir ao modelo para "só coordenar" não impede que ele edite tudo sozinho. O M
 | Parte | Conteúdo |
 |---|---|
 | Coordenação | o principal delega com `task`, acompanha, pergunta e mantém notas do Obsidian; shell, edição e leitura de código ficam bloqueados para ele. Exceção: se o `verifier` cair por falha do provedor e o Verdict liberar o principal como revisor, ele pode ler código e rodar testes, mas não editar |
+| Roteamento de delegação | cabeçalho estrito no início do item (`Project root:` + marcação `bulk-read`/`code-write`). O Maestro fixa só `agent` (`scout`/`sonic`), nunca `model` |
 | `maestro_git` | `status`, `diff`, `log`, `branch`, `commit`, `push` e `pr`, sem shell, sem `force` e sem push direto em `main` ou `master` |
 | Conferência do commit | com uma aprovação do Verdict, compara os arquivos pedidos com os aprovados; se algum estiver fora, você escolhe entre só os aprovados (quando houver), todos ou cancelar |
 | Aviso no push | lista os commits ainda não publicados e marca os que não têm registro de aprovação |
 | Barreira nos subagentes | bloqueia no shell deles os comandos comuns de Git que gravam, publicam ou descartam trabalho; leitura, `git add`, testes e compilação continuam livres |
+| Descoberta do projeto | você só diz o nome da pasta (ex.: "continue o OpenRO") e o Maestro acha a raiz exata nas pastas `Projetos` conhecidas ou no catálogo local opcional. Cada delegação abre com `Project root: <caminho absoluto>`; nome ambíguo nunca é chutado nem perguntado |
+| Frota multi-projeto | um pedido em vários projetos vira um plano de 2 a 10 alvos (`maestro_fleet`), delegado um por raiz. Você acompanha com `/maestro fleet` e para tudo com `/maestro stop`, sem apagar nada; com o Verdict armado, um projeto por vez |
+
+## Catálogo local (opcional)
+
+Fora das pastas `Projetos`, declare projetos em `.omp/projects.json` na sessão (o Maestro nunca cria esse arquivo):
+
+```json
+{"projects":[{"name":"OpenRO","root":"E:/Projetos/OpenRO","aliases":["ro-local"]}]}
+```
 
 ## Como funciona
 
 1. `/maestro once` liga o modo.
-2. O principal divide o pedido e delega a investigação, o código e os testes a subagentes `task`.
+2. O principal divide o pedido e delega a investigação, o código e os testes a subagentes `task`, abrindo cada tarefa de executor com a linha `Project root: <diretório absoluto>` da rodada (uma raiz por rodada).
 3. Com o [omp-verdict](https://github.com/bsk-iT/omp-verdict) ativo, o `verifier` revisa a entrega.
 4. Você confirma o commit, o push e o PR.
 
@@ -65,6 +76,9 @@ O instalador copia a extensão para `~/.omp/agent/extensions/`, com backup do ar
 | `/maestro on` | Mantém ligado na sessão |
 | `/maestro off` | Desliga e volta ao OMP normal |
 | `/maestro status` | Mostra modo, delegações, trabalhos em andamento e o estado do Verdict |
+| `/maestro doctor` | Diagnóstico somente leitura, em qualquer modo: catálogo, descoberta, ferramentas e Verdict — sem alterar nada |
+| `/maestro fleet` | Estado da frota multi-projeto: por alvo, raiz, agentes ligados, estado e Verdict daquela raiz |
+| `/maestro stop` | Para já, sem confirmação, os agentes da frota (todos, ou só os de um projeto) — sem apagar nem desfazer trabalho |
 
 Para publicar pelo `maestro_git`, use `/maestro on`: a ferramenta só funciona com o Maestro ligado, e o `once` pode desarmar antes do commit.
 
@@ -73,6 +87,7 @@ Para publicar pelo `maestro_git`, use `/maestro on`: a ferramenta só funciona c
 - **Não é sandbox.** Scripts, hooks, ferramentas MCP e comandos montados em execução podem escapar da barreira de Git dos subagentes.
 - **O registro de aprovação fica em memória.** Depois de reiniciar o OMP, commits anteriores aparecem no push como "sem registro de aprovação".
 - **Hooks do repositório executam** nos commits e pushes que você autoriza, como no Git normal.
+- **A descoberta por nome é estreita:** só pastas `Projetos` conhecidas, por nome exato, sem varrer o disco. Fora delas, só o catálogo local resolve; sem candidata, o principal segue no que não depende do destino.
 
 A [referência técnica](docs/REFERENCIA.md) traz a lista completa do que é permitido, o funcionamento do commit e todos os limites conhecidos.
 
