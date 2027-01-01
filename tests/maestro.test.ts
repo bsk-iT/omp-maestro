@@ -141,12 +141,6 @@ function harness(opts: HarnessOpts = {}) {
   const statuses = new Map<string, string>();
   const execCalls: ExecCall[] = [];
   let runningJobs: unknown[] = [];
-  let confirmAnswer = true;
-  let confirmHook: (() => void) | null = null;
-  const confirmCalls: { title: string; message: string }[] = [];
-  let selectAnswer: string | undefined;
-  let selectHook: (() => void) | null = null;
-  const selectCalls: { title: string; options: { label: string; description?: string }[] }[] = [];
   let ghResult: ExecResult = { stdout: "https://example.invalid/pr/1\n", stderr: "", code: 0 };
   const cancelCalls: string[] = [];
   const cancelResults = new Map<string, boolean>();
@@ -185,7 +179,7 @@ function harness(opts: HarnessOpts = {}) {
   };
 
   const pi = {
-    zod: { object: () => ({}), string: () => chain(), enum: () => chain(), array: () => chain() },
+    zod: { object: () => ({}), string: () => chain(), enum: () => chain(), array: () => chain(), boolean: () => chain() },
     events: {
       on: (channel: string, listener: (data: unknown) => void) => {
         let listeners = bus.get(channel);
@@ -223,16 +217,6 @@ function harness(opts: HarnessOpts = {}) {
     },
     hasUI: over.hasUI ?? opts.hasUI ?? true,
     ui: {
-      confirm: async (title: string, message: string) => {
-        confirmCalls.push({ title, message });
-        confirmHook?.();
-        return confirmAnswer;
-      },
-      select: async (title: string, options: { label: string; description?: string }[]) => {
-        selectCalls.push({ title, options });
-        selectHook?.();
-        return selectAnswer;
-      },
       notify: (message: string) => notices.push(message),
       setStatus: (key: string, value: string) => statuses.set(key, value),
     },
@@ -273,8 +257,6 @@ function harness(opts: HarnessOpts = {}) {
     notices,
     statuses,
     execCalls,
-    confirmCalls,
-    selectCalls,
     tools,
     handlers,
     emit,
@@ -292,18 +274,6 @@ function harness(opts: HarnessOpts = {}) {
       cancelDefault = value;
     },
     lifecycle: (payload: unknown) => busEmit("task:subagent:lifecycle", payload),
-    setConfirmAnswer: (value: boolean) => {
-      confirmAnswer = value;
-    },
-    setConfirmHook: (hook: (() => void) | null) => {
-      confirmHook = hook;
-    },
-    setSelectAnswer: (value: string | undefined) => {
-      selectAnswer = value;
-    },
-    setSelectHook: (hook: (() => void) | null) => {
-      selectHook = hook;
-    },
     setGhResult: (result: ExecResult) => {
       ghResult = result;
     },
@@ -471,7 +441,7 @@ describe("maestro policy (main agent)", () => {
     expect(recordOf(h.tools.get("maestro_locate_project"))?.loadMode).toBe("essential");
   });
 
-  test("bash tool-command form is blocked; the direct maestro_git call reaches execute and confirmation", async () => {
+  test("bash tool-command form is blocked; the direct maestro_git call reaches execute and commits without prompting", async () => {
     const repo = makeRepo();
     const h = await armedHarness({ cwd: repo });
     fs.appendFileSync(path.join(repo, "a.txt"), "direct\n", "utf8");
@@ -481,8 +451,6 @@ describe("maestro policy (main agent)", () => {
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "direct" });
     expect(result.isError).toBe(false);
-    expect(h.confirmCalls.length).toBe(1);
-    expect(h.confirmCalls[0].title).toContain("confirmar commit");
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).not.toBe(headBefore);
   });
 
@@ -1547,7 +1515,6 @@ describe("maestro_git", () => {
     expect(diffCall?.args).toContain("--no-textconv");
     const logCall = h.execCalls.find((call) => call.command === "git" && call.args.includes("log"));
     expect(logCall?.args).toContain("--no-textconv");
-    expect(h.confirmCalls.length).toBe(0);
   });
 
   test("diff output is truncated with a notice", async () => {
@@ -1563,14 +1530,12 @@ describe("maestro_git", () => {
     expect(diff.text).toContain("truncated");
   });
 
-  test("branch creates and switches after confirmation", async () => {
+  test("branch creates and switches without prompting", async () => {
     const { h, repo } = await gitHarness();
     const result = await h.gitTool({ op: "branch", cwd: repo, branch: "feature-x" });
     expect(result.isError).toBe(false);
+    expect(result.text).toContain("feature-x");
     expect(git(repo, ["branch", "--show-current"]).stdout.trim()).toBe("feature-x");
-    expect(h.confirmCalls.length).toBe(1);
-    expect(h.confirmCalls[0].message).toContain("Repositório:");
-    expect(h.confirmCalls[0].message).toContain("feature-x");
   });
 
   test("commit includes only the given paths, never another staged file", async () => {
@@ -1643,7 +1608,7 @@ describe("maestro_git", () => {
     expect(missing.text).toContain("title and a body");
   });
 
-  test("pathspec magic and directories are refused; the confirm lists real files", async () => {
+  test("pathspec magic and directories are refused; a real commit lands without prompting", async () => {
     const { h, repo } = await gitHarness();
     fs.mkdirSync(path.join(repo, "subdir"), { recursive: true });
     fs.writeFileSync(path.join(repo, "subdir", "alien.txt"), "alien\n", "utf8");
@@ -1654,14 +1619,13 @@ describe("maestro_git", () => {
       const attempt = await h.gitTool({ op: "commit", cwd: repo, paths, message: "sneak" });
       expect(attempt.isError, JSON.stringify(paths)).toBe(true);
     }
-    expect(h.confirmCalls.length).toBe(0);
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
     expect(git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout).not.toContain("alien");
 
     fs.appendFileSync(path.join(repo, "a.txt"), "real\n", "utf8");
     const ok = await h.gitTool({ op: "commit", cwd: repo, paths: ["./a.txt"], message: "real" });
     expect(ok.isError).toBe(false);
-    expect(h.confirmCalls[0].message).toContain("Arquivos: a.txt");
+    expect(git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout).toContain("a.txt");
   });
 
   test("legitimate bracket filenames commit literally, alien staged file untouched", async () => {
@@ -1678,7 +1642,7 @@ describe("maestro_git", () => {
     expect(committed).not.toContain("src/i.ts");
     expect(committed).not.toContain("alien");
     expect(git(repo, ["status", "--porcelain"]).stdout).toContain("A  alien.txt");
-    expect(h.confirmCalls[0].message).toContain("Arquivos: src/[id].ts");
+    expect(result.text).toContain("src/[id].ts");
   });
 
   test("argument injection is refused before anything runs", async () => {
@@ -1695,7 +1659,6 @@ describe("maestro_git", () => {
       const result = await h.gitTool(params);
       expect(result.isError, JSON.stringify(params)).toBe(true);
     }
-    expect(h.confirmCalls.length).toBe(0);
   });
 
   test("direct tool treats @file and - literally, never as file reads", async () => {
@@ -1715,7 +1678,7 @@ describe("maestro_git", () => {
     expect(dash.text).toContain("starting with '-'");
   });
 
-  test("merge in progress refuses the commit before any question", async () => {
+  test("merge in progress refuses the commit before anything runs", async () => {
     const { h, repo } = await gitHarness();
     expect(git(repo, ["checkout", "-qb", "side"]).code).toBe(0);
     fs.writeFileSync(path.join(repo, "b.txt"), "side\n", "utf8");
@@ -1732,7 +1695,6 @@ describe("maestro_git", () => {
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "x" });
     expect(result.isError).toBe(true);
     expect(result.text).toContain("merge");
-    expect(h.confirmCalls.length).toBe(0);
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   });
 
@@ -1752,7 +1714,6 @@ describe("maestro_git", () => {
     const refused = await rebase.h.gitTool({ op: "commit", cwd: rebase.repo, paths: ["a.txt"], message: "x" });
     expect(refused.isError).toBe(true);
     expect(refused.text).toContain("rebase");
-    expect(rebase.h.confirmCalls.length).toBe(0);
     expect(git(rebase.repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
 
     const detached = await gitHarness();
@@ -1763,7 +1724,7 @@ describe("maestro_git", () => {
     expect(refused2.text).toContain("destacado");
   });
 
-  test("prepared descendant outside the request refuses before the question", async () => {
+  test("prepared descendant outside the request refuses before anything runs", async () => {
     const { h, repo } = await gitHarness();
     fs.rmSync(path.join(repo, "a.txt"));
     fs.mkdirSync(path.join(repo, "a.txt"), { recursive: true });
@@ -1773,11 +1734,10 @@ describe("maestro_git", () => {
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "x" });
     expect(result.isError).toBe(true);
     expect(result.text).toContain("a.txt/b");
-    expect(h.confirmCalls.length).toBe(0);
     expect(git(repo, ["ls-files", "--error-unmatch", "a.txt/b"]).code).toBe(0);
   });
 
-  test("prepared ancestor outside the request refuses before the question", async () => {
+  test("prepared ancestor outside the request refuses before anything runs", async () => {
     const { h, repo } = await gitHarness();
     fs.rmSync(path.join(repo, "a.txt"));
     fs.mkdirSync(path.join(repo, "a.txt"), { recursive: true });
@@ -1793,7 +1753,6 @@ describe("maestro_git", () => {
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt/b"], message: "x" });
     expect(result.isError).toBe(true);
     expect(result.text).toContain("a.txt");
-    expect(h.confirmCalls.length).toBe(0);
     expect(git(repo, ["ls-files", "--error-unmatch", "a.txt"]).code).toBe(0);
   });
 
@@ -1807,20 +1766,15 @@ describe("maestro_git", () => {
     expect(git(repo, ["show", "--raw", "--format=", "HEAD"]).stdout).toContain("100755");
   });
 
-  test("refused without UI and when the operator declines", async () => {
+  test("headless (no UI) commit runs and warns in the result", async () => {
     const { h, repo } = await gitHarness();
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
     const noUiCtx = h.makeCtx({ hasUI: false });
     fs.appendFileSync(path.join(repo, "a.txt"), "x\n", "utf8");
-    const noUi = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "x" }, noUiCtx);
-    expect(noUi.isError).toBe(true);
-    expect(noUi.text).toContain("no UI");
-
-    h.setConfirmAnswer(false);
-    const declined = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "x" });
-    expect(declined.isError).toBe(true);
-    expect(declined.text).toContain("declined");
-    expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
+    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "x" }, noUiCtx);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain("Estado do Verdict:");
+    expect(git(repo, ["rev-parse", "HEAD"]).stdout).not.toBe(headBefore);
   });
 
   test("refuses in subagents and while Maestro is off", async () => {
@@ -1833,7 +1787,7 @@ describe("maestro_git", () => {
     expect(off.text).toContain("Maestro is off");
   });
 
-  test("verdict states gate commit: blocked states refuse without asking, others warn", async () => {
+  test("verdict states gate commit: blocked states refuse, others warn in the result", async () => {
     const blocked = ["pending", "needs-project", "unverified", "error"];
     for (const result of blocked) {
       const repo = makeRepo();
@@ -1847,7 +1801,6 @@ describe("maestro_git", () => {
       const attempt = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "x" });
       expect(attempt.isError, result).toBe(true);
       expect(attempt.text).toContain(result);
-      expect(h.confirmCalls.length, result).toBe(0);
       expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
     }
 
@@ -1871,8 +1824,7 @@ describe("maestro_git", () => {
       const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
       const attempt = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "x" });
       expect(attempt.isError, scenario.name).toBe(false);
-      expect(h.confirmCalls.length, scenario.name).toBe(1);
-      expect(h.confirmCalls[0].message, scenario.name).toContain(scenario.warn);
+      expect(attempt.text, scenario.name).toContain(scenario.warn);
       expect(git(repo, ["rev-parse", "HEAD"]).stdout).not.toBe(headBefore);
     }
 
@@ -1886,8 +1838,8 @@ describe("maestro_git", () => {
     fs.appendFileSync(path.join(repo, "a.txt"), "x\n", "utf8");
     const attempt = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "x" });
     expect(attempt.isError).toBe(false);
-    expect(h.confirmCalls[0].message).toContain("sem aprovação do Verdict");
-    expect(h.confirmCalls[0].message).toContain("outro root");
+    expect(attempt.text).toContain("sem aprovação do Verdict");
+    expect(attempt.text).toContain("outro root");
   }, 30000);
 
   test("verdict root relation: containing or contained roots block, unrelated only warns", async () => {
@@ -1912,24 +1864,23 @@ describe("maestro_git", () => {
       const attempt = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "x" });
       expect(attempt.isError, scenario.name).toBe(scenario.blocked);
       if (scenario.blocked) {
-        expect(h.confirmCalls.length, scenario.name).toBe(0);
         expect(git(repo, ["rev-parse", "HEAD"]).stdout, scenario.name).toBe(headBefore);
       } else {
-        expect(h.confirmCalls.length, scenario.name).toBe(1);
-        expect(h.confirmCalls[0].message, scenario.name).toContain(scenario.warn);
+        expect(attempt.text, scenario.name).toContain(scenario.warn);
       }
     }
   });
 
-  test("a verdict state change during confirmation stops the commit", async () => {
+  test("a verdict state change before execution stops the commit", async () => {
     const { h, repo } = await gitHarness();
-    let result = "verified";
-    h.setVerdictResponder((payload) => ({
-      version: 1, sessionId: payload.sessionId, mode: "on", root: repo, result,
-      reason: "stub", changes: 1, authors: [], verifier: null, reviewer: null, independent: false,
-    }));
-    h.setConfirmHook(() => {
-      result = "pending";
+    let queries = 0;
+    h.setVerdictResponder((payload) => {
+      queries += 1;
+      return {
+        version: 1, sessionId: payload.sessionId, mode: "on", root: repo,
+        result: queries >= 2 ? "pending" : "verified",
+        reason: "stub", changes: 1, authors: [], verifier: null, reviewer: null, independent: false,
+      };
     });
     fs.appendFileSync(path.join(repo, "a.txt"), "x\n", "utf8");
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
@@ -1965,7 +1916,7 @@ async function verifiedRepoHarness(
       authors: [],
       verifier: null,
       reviewer: null,
-      independent: false,
+      independent: true,
       ...(paths ? { paths } : {}),
       ...(revision ? { revision } : {}),
     };
@@ -2005,7 +1956,7 @@ async function partialRepoHarness(
 }
 
 describe("maestro_git: approved paths", () => {
-  test("all requested approved (deletion included) commits with the single plain confirmation", async () => {
+  test("all requested approved (deletion included) commits without prompting", async () => {
     const { h, repo } = await verifiedRepoHarness(() => ["a.txt", "deleted.txt"]);
     fs.writeFileSync(path.join(repo, "deleted.txt"), "gone\n", "utf8");
     expect(git(repo, ["add", "deleted.txt"]).code).toBe(0);
@@ -2015,8 +1966,6 @@ describe("maestro_git: approved paths", () => {
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "deleted.txt"], message: "work" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(0);
-    expect(h.confirmCalls.length).toBe(1);
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).not.toBe(headBefore);
     const committed = git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout;
     expect(committed).toContain("a.txt");
@@ -2029,7 +1978,6 @@ describe("maestro_git: approved paths", () => {
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(0);
   });
 
   test("requesting A.TXT commits the tracked a.txt (index spelling wins)", async () => {
@@ -2143,7 +2091,7 @@ describe("maestro_git: approved paths", () => {
     pushHeadAsPrFixture(repo, "feature-check");
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError).toBe(false);
-    const line = (h.confirmCalls.at(-1)?.message ?? "").split("\n").find((entry) => entry.startsWith(short)) ?? "";
+    const line = pr.text.split("\n").find((entry) => entry.startsWith(short)) ?? "";
     expect(line).toContain("sem registro de aprovação");
   });
 
@@ -2223,7 +2171,7 @@ describe("maestro_git: approved paths", () => {
     pushHeadAsPrFixture(repo, "feature-check");
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError).toBe(false);
-    const line = (h.confirmCalls.at(-1)?.message ?? "").split("\n").find((entry) => entry.startsWith(short)) ?? "";
+    const line = pr.text.split("\n").find((entry) => entry.startsWith(short)) ?? "";
     expect(line).toContain("sem registro de aprovação");
   });
 
@@ -2305,7 +2253,7 @@ describe("maestro_git: approved paths", () => {
     pushHeadAsPrFixture(repo, "feature-check");
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError).toBe(false);
-    const context = h.confirmCalls.at(-1)?.message ?? "";
+    const context = pr.text;
     expect(context).toContain("sem registro de aprovação");
   });
 
@@ -2332,7 +2280,7 @@ describe("maestro_git: approved paths", () => {
     pushHeadAsPrFixture(repo, "feature-check");
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError).toBe(false);
-    const line = (h.confirmCalls.at(-1)?.message ?? "").split("\n").find((entry) => entry.startsWith(short)) ?? "";
+    const line = pr.text.split("\n").find((entry) => entry.startsWith(short)) ?? "";
     expect(line).toContain("sem registro de aprovação");
   });
 
@@ -2351,7 +2299,7 @@ describe("maestro_git: approved paths", () => {
     pushHeadAsPrFixture(repo, "feature-check");
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError).toBe(false);
-    const line = (h.confirmCalls.at(-1)?.message ?? "").split("\n").find((entry) => entry.startsWith(short)) ?? "";
+    const line = pr.text.split("\n").find((entry) => entry.startsWith(short)) ?? "";
     expect(line).toContain("sem registro de aprovação");
   });
 
@@ -2424,54 +2372,44 @@ describe("maestro_git: approved paths", () => {
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(0);
-    expect(h.confirmCalls[0].message).toContain("verified");
+    expect(result.text).toContain("verified");
   });
 
-  test("subdir root: file outside the root goes to the unapproved group and opens the choice", async () => {
+  test("subdir root: file outside the root is left out by default", async () => {
     const { h, repo } = await verifiedRepoHarness(() => ["y.txt"], (dir) => path.join(dir, "sub"));
     fs.mkdirSync(path.join(repo, "sub"), { recursive: true });
     fs.writeFileSync(path.join(repo, "sub", "y.txt"), "why\n", "utf8");
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
-    h.setSelectAnswer("Commitar só os aprovados");
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["sub/y.txt", "a.txt"], message: "work" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(1);
-    expect(h.selectCalls[0].options.map((option) => option.label)).toContain("Commitar só os aprovados");
-    const shown = h.selectCalls[0].options.map((option) => option.description ?? "").join("\n");
-    expect(shown).toContain("sub/y.txt");
-    expect(shown).toContain("Fora da revisão do Verdict:");
-    expect(shown).toContain("a.txt");
+    expect(result.text).toContain("fora da revisão do Verdict");
+    expect(result.text).toContain("a.txt");
     const committed = git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout;
     expect(committed).toContain("sub/y.txt");
     expect(committed).not.toContain("\na.txt");
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).not.toBe(headBefore);
   });
 
-  test("subdir root: commit entirely inside the root stays a plain confirmation", async () => {
+  test("subdir root: commit entirely inside the root warns in the result", async () => {
     const { h, repo } = await verifiedRepoHarness(() => ["y.txt"], (dir) => path.join(dir, "sub"));
     fs.mkdirSync(path.join(repo, "sub"), { recursive: true });
     fs.writeFileSync(path.join(repo, "sub", "y.txt"), "why\n", "utf8");
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["sub/y.txt"], message: "work" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(0);
-    expect(h.confirmCalls.length).toBe(1);
-    expect(h.confirmCalls[0].message).toContain("verified apenas para");
+    expect(result.text).toContain("verified apenas para");
     expect(git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout).toContain("sub/y.txt");
   });
 
-  test("parent root: repo file outside the approved list opens the choice", async () => {
+  test("parent root: repo file outside the approved list is left out by default", async () => {
     const { h, repo } = await verifiedRepoHarness(
       () => [`${path.basename(repo)}/a.txt`],
       (dir) => path.dirname(dir),
     );
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     fs.writeFileSync(path.join(repo, "b.txt"), "bee\n", "utf8");
-    h.setSelectAnswer("Commitar só os aprovados");
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "b.txt"], message: "work" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(1);
     const committed = git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout;
     expect(committed).toContain("a.txt");
     expect(committed).not.toContain("b.txt");
@@ -2483,68 +2421,48 @@ describe("maestro_git: approved paths", () => {
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(0);
-    expect(h.confirmCalls.length).toBe(1);
-    expect(h.confirmCalls[0].message).toContain("sem aprovação do Verdict");
-    expect(h.confirmCalls[0].message).toContain("outro root");
+    expect(result.text).toContain("sem aprovação do Verdict");
+    expect(result.text).toContain("outro root");
   });
 
-  test("some unapproved: grouped question, 'só os aprovados' commits only those", async () => {
+  test("some unapproved: by default only the sealed paths commit, the rest stays out with a warning", async () => {
     const { h, repo } = await verifiedRepoHarness(() => ["a.txt"]);
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     fs.writeFileSync(path.join(repo, "b.txt"), "bee\n", "utf8");
-    h.setSelectAnswer("Commitar só os aprovados");
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "b.txt"], message: "work" });
     expect(result.isError).toBe(false);
-    expect(h.confirmCalls.length).toBe(0);
-    expect(h.selectCalls.length).toBe(1);
-    const shown = `${h.selectCalls[0].title}\n${h.selectCalls[0].options.map((option) => option.description ?? "").join("\n")}`;
-    expect(shown).toContain("Arquivos aprovados:");
-    expect(shown).toContain("Fora da revisão do Verdict:");
-    expect(shown).toContain("a.txt");
-    expect(shown).toContain("b.txt");
-    expect(h.selectCalls[0].options.map((option) => option.label)).toEqual([
-      "Commitar só os aprovados",
-      "Commitar todos",
-      "Cancelar",
-    ]);
+    expect(result.text).toContain("só os arquivos aprovados foram commitados");
+    expect(result.text).toContain("fora da revisão do Verdict");
+    expect(result.text).toContain("b.txt");
     const committed = git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout;
     expect(committed).toContain("a.txt");
     expect(committed).not.toContain("b.txt");
     expect(git(repo, ["status", "--porcelain"]).stdout).toContain("b.txt");
   });
 
-  test("some unapproved: 'todos' commits all; cancel and closed dialog commit nothing", async () => {
-    const all = await verifiedRepoHarness(() => ["a.txt"]);
-    fs.appendFileSync(path.join(all.repo, "a.txt"), "more\n", "utf8");
-    fs.writeFileSync(path.join(all.repo, "b.txt"), "bee\n", "utf8");
-    all.h.setSelectAnswer("Commitar todos");
-    const todos = await all.h.gitTool({ op: "commit", cwd: all.repo, paths: ["a.txt", "b.txt"], message: "work" });
-    expect(todos.isError).toBe(false);
-    const committed = git(all.repo, ["show", "--name-only", "--format=", "HEAD"]).stdout;
+  test("some unapproved: includeUnapproved:true commits all, warned as unsealed", async () => {
+    const { h, repo } = await verifiedRepoHarness(() => ["a.txt"]);
+    fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
+    fs.writeFileSync(path.join(repo, "b.txt"), "bee\n", "utf8");
+    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "b.txt"], message: "work", includeUnapproved: true });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain("includeUnapproved");
+    expect(result.text).toContain("sem selo");
+    const committed = git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout;
     expect(committed).toContain("a.txt");
     expect(committed).toContain("b.txt");
-
-    const cancelled = await verifiedRepoHarness(() => ["a.txt"]);
-    fs.appendFileSync(path.join(cancelled.repo, "a.txt"), "more\n", "utf8");
-    fs.writeFileSync(path.join(cancelled.repo, "b.txt"), "bee\n", "utf8");
-    const headBefore = git(cancelled.repo, ["rev-parse", "HEAD"]).stdout;
-    cancelled.h.setSelectAnswer("Cancelar");
-    const byLabel = await cancelled.h.gitTool({ op: "commit", cwd: cancelled.repo, paths: ["a.txt", "b.txt"], message: "work" });
-    expect(byLabel.isError).toBe(true);
-    cancelled.h.setSelectAnswer(undefined);
-    const byClose = await cancelled.h.gitTool({ op: "commit", cwd: cancelled.repo, paths: ["a.txt", "b.txt"], message: "work" });
-    expect(byClose.isError).toBe(true);
-    expect(git(cancelled.repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   });
 
-  test("none approved: only 'todos' or 'cancelar' are offered", async () => {
+  test("none approved: refused by default (empty commit avoided); includeUnapproved:true commits unsealed", async () => {
     const { h, repo } = await verifiedRepoHarness(() => ["other.txt"]);
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
-    h.setSelectAnswer("Commitar todos");
-    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work" });
+    const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
+    const refused = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work" });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain("includeUnapproved");
+    expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
+    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work", includeUnapproved: true });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls[0].options.map((option) => option.label)).toEqual(["Commitar todos", "Cancelar"]);
     expect(git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout).toContain("a.txt");
   });
 
@@ -2553,9 +2471,8 @@ describe("maestro_git: approved paths", () => {
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(0);
-    expect(h.confirmCalls[0].message).toContain("não foi possível conferir os arquivos");
-    expect(h.confirmCalls[0].message).toContain("verified");
+    expect(result.text).toContain("não foi possível conferir os arquivos");
+    expect(result.text).toContain("verified");
   });
 
   test("rename: only the new name requested is outside the review; the old approval does not cover it", async () => {
@@ -2565,11 +2482,13 @@ describe("maestro_git: approved paths", () => {
     expect(git(repo, ["commit", "-m", "old"]).code).toBe(0);
     expect(git(repo, ["mv", "old.txt", "new.txt"]).code).toBe(0);
     fs.appendFileSync(path.join(repo, "new.txt"), "extra\n", "utf8");
-    h.setSelectAnswer("Commitar todos");
-    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["new.txt"], message: "rename half" });
+    const refused = await h.gitTool({ op: "commit", cwd: repo, paths: ["new.txt"], message: "rename half" });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain("includeUnapproved");
+    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["new.txt"], message: "rename half", includeUnapproved: true });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls[0].options.map((option) => option.label)).toEqual(["Commitar todos", "Cancelar"]);
-    expect(h.selectCalls[0].options[0].description).toContain("Fora da revisão do Verdict:");
+    expect(result.text).toContain("fora da revisão do Verdict");
+    expect(result.text).toContain("includeUnapproved");
     expect(git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout).toContain("new.txt");
     expect(git(repo, ["status", "--porcelain"]).stdout).toContain("old.txt");
   });
@@ -2583,9 +2502,8 @@ describe("maestro_git: approved paths", () => {
     fs.appendFileSync(path.join(repo, "other.txt"), "dirty\n", "utf8");
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(0);
-    expect(h.confirmCalls[0].message).toContain("Aviso:");
-    expect(h.confirmCalls[0].message).toContain("other.txt");
+    expect(result.text).toContain("Aviso:");
+    expect(result.text).toContain("other.txt");
     expect(git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout).not.toContain("other.txt");
     expect(git(repo, ["status", "--porcelain"]).stdout).toContain("other.txt");
   });
@@ -2598,16 +2516,15 @@ describe("maestro_git: approved paths", () => {
     expect(git(repo, ["mv", "old.txt", "new.txt"]).code).toBe(0);
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["new.txt"], message: "rename half" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(0);
-    expect(h.confirmCalls[0].message).toContain("old.txt");
+    expect(result.text).toContain("old.txt");
     expect(git(repo, ["status", "--porcelain"]).stdout).toContain("old.txt");
   });
 
-  test("approval lost during the confirmation aborts before git add", async () => {
-    let paths: string[] = ["a.txt"];
-    const { h, repo } = await verifiedRepoHarness(() => paths);
-    h.setConfirmHook(() => {
-      paths = [];
+  test("approval lost before execution aborts before git add", async () => {
+    let queries = 0;
+    const { h, repo } = await verifiedRepoHarness(() => {
+      queries += 1;
+      return queries >= 2 ? [] : ["a.txt"];
     });
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
@@ -2617,22 +2534,131 @@ describe("maestro_git: approved paths", () => {
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   });
 
-  test("revision changed during the confirmation aborts even with same paths; same revision commits", async () => {
-    let revision = "rev-1";
-    const { h, repo } = await verifiedRepoHarness(() => ["a.txt"], (dir) => dir, () => revision);
-    h.setConfirmHook(() => {
-      revision = "rev-2";
-    });
+  test("revision changed before execution aborts even with same paths; same revision commits", async () => {
+    let queries = 0;
+    const { h, repo } = await verifiedRepoHarness(
+      () => ["a.txt"],
+      (dir) => dir,
+      () => {
+        queries += 1;
+        return queries === 2 ? "rev-2" : "rev-1";
+      },
+    );
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
     const attempt = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work" });
     expect(attempt.isError).toBe(true);
     expect(attempt.text).toContain("revisão do Verdict mudou");
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
-    h.setConfirmHook(null);
     const retry = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work" });
     expect(retry.isError).toBe(false);
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).not.toBe(headBefore);
+  });
+
+  test("verified with reviewer:main and independent:false warns clearly, records no full seal, and technical FAIL still blocks", async () => {
+    const repo = makeRepo();
+    const h = await armedHarness({ cwd: repo });
+    let tf = false;
+    h.setVerdictResponder((payload) => ({
+      version: 1,
+      sessionId: payload.sessionId,
+      mode: "on",
+      root: repo,
+      result: "verified",
+      reason: "self review after provider failure",
+      changes: 1,
+      authors: [],
+      verifier: null,
+      reviewer: "main",
+      independent: false,
+      mainReview: false,
+      paths: ["a.txt"],
+      revision: "rev-main",
+      ...(tf ? { technicalFailure: true } : {}),
+    }));
+    fs.appendFileSync(path.join(repo, "a.txt"), "self reviewed\n", "utf8");
+    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "self reviewed work" });
+    expect(result.isError, result.text).toBe(false);
+    expect(result.text).toContain("independent:false");
+    expect(result.text).toContain("NÃO é aprovação independente integral");
+    const hash = git(repo, ["rev-parse", "HEAD"]).stdout.trim();
+    const real = fs.realpathSync(repo);
+    const folded = process.platform === "win32" ? real.toLowerCase() : real;
+    const registryFile = path.join(h.registryDir, `${createHash("sha256").update(folded).digest("hex")}.ndjson`);
+    const registryText = fs.readFileSync(registryFile, "utf8");
+    expect(registryText).toContain(hash);
+    expect(registryText).toContain('"kind":"authorized-reservations"');
+    expect(registryText).not.toContain("approved-full");
+    expect(registryText).not.toContain("approved-subset");
+    // The durable record surfaces in the publication interval without any seal claim.
+    const short = git(repo, ["rev-parse", "--short=8", "HEAD"]).stdout.trim();
+    expect(git(repo, ["checkout", "-qb", "feature-check"]).code).toBe(0);
+    pushHeadAsPrFixture(repo, "feature-check");
+    const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
+    expect(pr.isError, pr.text).toBe(false);
+    const line = pr.text.split("\n").find((entry) => entry.startsWith(short)) ?? "";
+    expect(line).toContain("autorizado com ressalvas, sem selo (registro local)");
+    expect(line).not.toContain("aprovado integral");
+    // Authentic technical FAIL still blocks even a self-verified answer.
+    tf = true;
+    fs.appendFileSync(path.join(repo, "a.txt"), "blocked\n", "utf8");
+    const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
+    const blocked = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "blocked" });
+    expect(blocked.isError).toBe(true);
+    expect(blocked.text).toContain("FAIL técnico");
+    expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
+  });
+
+  test("independent:false appearing at revalidation downgrades the record; gaining independence never promotes it", async () => {
+    const registryTextOf = (h: { registryDir: string }, repo: string): string => {
+      const real = fs.realpathSync(repo);
+      const folded = process.platform === "win32" ? real.toLowerCase() : real;
+      return fs.readFileSync(path.join(h.registryDir, `${createHash("sha256").update(folded).digest("hex")}.ndjson`), "utf8");
+    };
+    async function scenario(firstIndependent: boolean, secondIndependent: boolean) {
+      const repo = makeRepo();
+      const h = await armedHarness({ cwd: repo });
+      let queries = 0;
+      h.setVerdictResponder((payload) => {
+        queries += 1;
+        return {
+          version: 1,
+          sessionId: payload.sessionId,
+          mode: "on",
+          root: repo,
+          result: "verified",
+          reason: "stub flip",
+          changes: 1,
+          authors: [],
+          verifier: null,
+          reviewer: null,
+          independent: queries >= 2 ? secondIndependent : firstIndependent,
+          mainReview: false,
+          paths: ["a.txt"],
+          revision: "rev-flip",
+        };
+      });
+      fs.appendFileSync(path.join(repo, "a.txt"), "flip\n", "utf8");
+      const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "flip work" });
+      return { h, repo, result };
+    }
+
+    const downgraded = await scenario(true, false);
+    expect(downgraded.result.isError, downgraded.result.text).toBe(false);
+    expect(downgraded.result.text).toContain("reconferência do Verdict veio com independent:false");
+    expect(downgraded.result.text).toContain("NÃO é aprovação independente integral");
+    const downgradedRegistry = registryTextOf(downgraded.h, downgraded.repo);
+    expect(downgradedRegistry).toContain('"kind":"authorized-reservations"');
+    expect(downgradedRegistry).not.toContain("approved-full");
+    expect(downgradedRegistry).not.toContain("approved-subset");
+
+    const promoted = await scenario(false, true);
+    expect(promoted.result.isError, promoted.result.text).toBe(false);
+    expect(promoted.result.text).toContain("Verdict verified com independent:false");
+    const promotedRegistry = registryTextOf(promoted.h, promoted.repo);
+    expect(promotedRegistry).toContain('"kind":"authorized-reservations"');
+    expect(promotedRegistry).not.toContain("approved-full");
+    expect(promotedRegistry).not.toContain("approved-subset");
   });
 
   test("directory replaced by a file: invariant aborts citing children, restores index, then all-together works", async () => {
@@ -2647,7 +2673,7 @@ describe("maestro_git: approved paths", () => {
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
     const refused = await h.gitTool({ op: "commit", cwd: repo, paths: ["sub"], message: "replace" });
     expect(refused.isError).toBe(true);
-    expect(refused.text).toContain("fora da lista confirmada");
+    expect(refused.text).toContain("fora da lista selecionada");
     expect(refused.text).toContain("sub/a");
     expect(refused.text).toContain("sub/b");
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
@@ -2716,12 +2742,11 @@ describe("maestro_git: approved paths", () => {
     expect(ok.isError).toBe(false);
   });
 
-  test("approval lost during the grouped question aborts before git add", async () => {
-    let paths: string[] = ["a.txt"];
-    const { h, repo } = await verifiedRepoHarness(() => paths);
-    h.setSelectAnswer("Commitar só os aprovados");
-    h.setSelectHook(() => {
-      paths = [];
+  test("approval lost before execution (mixed request) aborts before git add", async () => {
+    let queries = 0;
+    const { h, repo } = await verifiedRepoHarness(() => {
+      queries += 1;
+      return queries >= 2 ? [] : ["a.txt"];
     });
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     fs.writeFileSync(path.join(repo, "b.txt"), "bee\n", "utf8");
@@ -2734,23 +2759,16 @@ describe("maestro_git: approved paths", () => {
 });
 
 describe("maestro_git: partial seal (unverified + partialPaths)", () => {
-  test("mixed request: 'só os aprovados' commits only the sealed subset, with uncertain-authorship wording", async () => {
+  test("mixed request: by default only the sealed subset commits, with uncertain-authorship warning", async () => {
     let mode = "unverified";
     const { h, repo } = await partialRepoHarness(() => ["a.txt"], () => "rev-1", () => mode);
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     fs.writeFileSync(path.join(repo, "b.txt"), "bee\n", "utf8");
-    h.setSelectAnswer("Commitar só os aprovados");
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "b.txt"], message: "partial work" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(1);
-    expect(h.selectCalls[0].options.map((option) => option.label)).toEqual([
-      "Commitar só os aprovados",
-      "Commitar todos sem selo",
-      "Cancelar",
-    ]);
-    const shown = `${h.selectCalls[0].title}\n${h.selectCalls[0].options.map((option) => option.description ?? "").join("\n")}`;
-    expect(shown).toContain("autoria incerta");
-    expect(shown).toContain("b.txt");
+    expect(result.text).toContain("autoria incerta");
+    expect(result.text).toContain("b.txt");
+    expect(result.text).toContain("só o subconjunto selado foi commitado");
     const committed = git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout;
     expect(committed).toContain("a.txt");
     expect(committed).not.toContain("\nb.txt");
@@ -2762,20 +2780,21 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
     pushHeadAsPrFixture(repo, "feature-check");
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError).toBe(false);
-    const line = (h.confirmCalls.at(-1)?.message ?? "").split("\n").find((entry) => entry.startsWith(short)) ?? "";
+    const line = pr.text.split("\n").find((entry) => entry.startsWith(short)) ?? "";
     expect(line).toContain("partial work");
     expect(line).toContain("subconjunto aprovado (registro local, sem selo integral)");
     expect(line).not.toContain("externo, sem registro");
   });
 
-  test("mixed request: 'todos sem selo' commits all and is recorded as authorized with reservations, without seal", async () => {
+  test("mixed request: includeUnapproved:true commits all and is recorded as authorized with reservations, without seal", async () => {
     let mode = "unverified";
     const { h, repo } = await partialRepoHarness(() => ["a.txt"], () => "rev-1", () => mode);
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     fs.writeFileSync(path.join(repo, "b.txt"), "bee\n", "utf8");
-    h.setSelectAnswer("Commitar todos sem selo");
-    const committed = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "b.txt"], message: "unsealed work" });
+    const committed = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "b.txt"], message: "unsealed work", includeUnapproved: true });
     expect(committed.isError).toBe(false);
+    expect(committed.text).toContain("includeUnapproved");
+    expect(committed.text).toContain("sem selo");
     const names = git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout;
     expect(names).toContain("a.txt");
     expect(names).toContain("b.txt");
@@ -2785,7 +2804,7 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
     pushHeadAsPrFixture(repo, "feature-check");
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError).toBe(false);
-    const line = (h.confirmCalls.at(-1)?.message ?? "").split("\n").find((entry) => entry.startsWith(short)) ?? "";
+    const line = pr.text.split("\n").find((entry) => entry.startsWith(short)) ?? "";
     expect(line).toContain("autorizado com ressalvas, sem selo (registro local)");
     expect(line).not.toContain("aprovado integral");
   });
@@ -2803,9 +2822,8 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
     fs.appendFileSync(path.join(repo, "a.txt"), "pending outside\n", "utf8");
     const push = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(push.isError, push.text).toBe(false);
-    const pushMessage = h.confirmCalls.at(-1)?.message ?? "";
-    expect(pushMessage).toContain("externo, sem registro de aprovação");
-    expect(pushMessage).toContain("Mudanças locais pendentes não entram nesta publicação");
+    expect(push.text).toContain("externo, sem registro de aprovação");
+    expect(push.text).toContain("Mudanças locais pendentes não entram nesta publicação");
     expect(git(bare, ["rev-parse", "--verify", "-q", "refs/heads/feature-partial"]).code).toBe(0);
     expect(git(bare, ["show", "refs/heads/feature-partial:a.txt"]).stdout).not.toContain("pending outside");
     // PR after the push: base main must exist on the remote (root commit only).
@@ -2813,13 +2831,19 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
     expect(git(repo, ["push", "origin", `${root}:refs/heads/main`]).code).toBe(0);
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError, pr.text).toBe(false);
-    expect(h.confirmCalls.at(-1)?.message ?? "").toContain("externo, sem registro de aprovação");
+    expect(pr.text).toContain("externo, sem registro de aprovação");
   });
 
-  test("partial seal appearing after confirmation does not block push of the confirmed interval", async () => {
-    let result = "off";
-    let partial: unknown = undefined;
-    const { h, repo } = await partialRepoHarness(() => partial, () => "rev-9", () => result);
+  test("partial seal appearing before execution does not block push of the resolved interval", async () => {
+    let queries = 0;
+    const { h, repo } = await partialRepoHarness(
+      () => {
+        queries += 1;
+        return queries >= 2 ? ["a.txt"] : undefined;
+      },
+      () => "rev-9",
+      () => (queries >= 2 ? "unverified" : "off"),
+    );
     const bare = tempDir("maestro-bare-");
     expect(git(bare, ["init", "--bare"]).code).toBe(0);
     expect(git(repo, ["remote", "add", "origin", bare]).code).toBe(0);
@@ -2827,10 +2851,6 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     expect(git(repo, ["add", "a.txt"]).code).toBe(0);
     expect(git(repo, ["commit", "-m", "direct"]).code).toBe(0);
-    h.setConfirmHook(() => {
-      result = "unverified";
-      partial = ["a.txt"];
-    });
     const push = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(push.isError, push.text).toBe(false);
     expect(git(bare, ["rev-parse", "--verify", "-q", "refs/heads/feature-fresh"]).code).toBe(0);
@@ -2843,24 +2863,24 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work" });
     expect(result.isError).toBe(true);
     expect(result.text).toContain("unverified");
-    expect(h.selectCalls.length).toBe(0);
-    expect(h.confirmCalls.length).toBe(0);
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   });
 
-  test("approved set gained during confirmation aborts and never seals 'todos sem selo'", async () => {
-    let partial: unknown = ["a.txt"];
-    const { h, repo } = await partialRepoHarness(() => partial, () => "rev-1");
-    h.setSelectAnswer("Commitar todos sem selo");
-    h.setSelectHook(() => {
-      partial = ["a.txt", "b.txt"];
-    });
+  test("approved set gained before execution aborts and never seals an includeUnapproved commit", async () => {
+    let queries = 0;
+    const { h, repo } = await partialRepoHarness(
+      () => {
+        queries += 1;
+        return queries >= 2 ? ["a.txt", "b.txt"] : ["a.txt"];
+      },
+      () => "rev-1",
+    );
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     fs.writeFileSync(path.join(repo, "b.txt"), "bee\n", "utf8");
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
-    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "b.txt"], message: "work" });
+    const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "b.txt"], message: "work", includeUnapproved: true });
     expect(result.isError).toBe(true);
-    expect(result.text).toContain("conjunto de arquivos aprovados do Verdict mudou durante a confirmação");
+    expect(result.text).toContain("conjunto de arquivos aprovados do Verdict mudou antes da execução");
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   });
 
@@ -2893,18 +2913,11 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     fs.writeFileSync(path.join(sub, "b.txt"), "bee\n", "utf8");
     fs.writeFileSync(path.join(repo, "c.txt"), "cee\n", "utf8");
-    h.setSelectAnswer("Commitar só os aprovados");
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "sub/b.txt", "c.txt"], message: "multi partial" });
     expect(result.isError, result.text).toBe(false);
-    expect(h.selectCalls[0].options.map((option) => option.label)).toEqual([
-      "Commitar só os aprovados",
-      "Commitar todos sem selo",
-      "Cancelar",
-    ]);
-    const shown = `${h.selectCalls[0].title}\n${h.selectCalls[0].options.map((option) => option.description ?? "").join("\n")}`;
-    expect(shown).toContain("prevalece sobre verified");
-    expect(shown).toContain("sem selo pleno de raiz");
-    expect(shown).toContain("autoria incerta");
+    expect(result.text).toContain("prevalece sobre verified");
+    expect(result.text).toContain("sem selo pleno de raiz");
+    expect(result.text).toContain("autoria incerta");
     const committed = git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout;
     expect(committed).toContain("a.txt");
     expect(committed).toContain("sub/b.txt");
@@ -2916,12 +2929,12 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
     pushHeadAsPrFixture(repo, "feature-check");
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError).toBe(false);
-    const line = (h.confirmCalls.at(-1)?.message ?? "").split("\n").find((entry) => entry.startsWith(short)) ?? "";
+    const line = pr.text.split("\n").find((entry) => entry.startsWith(short)) ?? "";
     expect(line).toContain("multi partial");
     expect(line).not.toContain("sem registro de aprovação");
   });
 
-  test("'todos sem selo' stages tracked DLLs under ignored bin/ plus baseline; a new ignored path is refused, never forced", async () => {
+  test("includeUnapproved:true stages tracked DLLs under ignored bin/ plus baseline; a new ignored path is refused, never forced", async () => {
     const { h, repo } = await partialRepoHarness(() => ["a.txt"], () => "rev-1");
     fs.mkdirSync(path.join(repo, "bin"), { recursive: true });
     fs.writeFileSync(path.join(repo, ".gitignore"), "bin/\n", "utf8");
@@ -2935,12 +2948,12 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
     fs.appendFileSync(path.join(repo, "bin", "tracked-a.dll"), "dll-a-2\n", "utf8");
     fs.appendFileSync(path.join(repo, "bin", "tracked-b.dll"), "dll-b-2\n", "utf8");
     fs.appendFileSync(path.join(repo, "generator-baseline.sha256"), "base-2\n", "utf8");
-    h.setSelectAnswer("Commitar todos sem selo");
     const result = await h.gitTool({
       op: "commit",
       cwd: repo,
       paths: ["a.txt", "bin/tracked-a.dll", "bin/tracked-b.dll", "generator-baseline.sha256"],
       message: "generated tracked",
+      includeUnapproved: true,
     });
     expect(result.isError).toBe(false);
     const names = git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout;
@@ -2950,44 +2963,43 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
     // A brand-new ignored file is refused outright (no forcing), HEAD untouched.
     fs.writeFileSync(path.join(repo, "bin", "new.dll"), "dll-new\n", "utf8");
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
-    const refused = await h.gitTool({ op: "commit", cwd: repo, paths: ["bin/new.dll"], message: "new ignored" });
+    const refused = await h.gitTool({ op: "commit", cwd: repo, paths: ["bin/new.dll"], message: "new ignored", includeUnapproved: true });
     expect(refused.isError).toBe(true);
     expect(refused.text).toContain("ignorado");
     expect(refused.text).toContain("bin/new.dll");
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   });
 
-  test("request entirely inside the partial seal stays a plain confirmation naming the partial seal", async () => {
+  test("request entirely inside the partial seal warns naming the partial seal in the result", async () => {
     const { h, repo } = await partialRepoHarness(() => ["a.txt"]);
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "sealed subset" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(0);
-    expect(h.confirmCalls[0].message).toContain("aprovado parcial");
-    expect(h.confirmCalls[0].message).toContain("Selo parcial:");
+    expect(result.text).toContain("aprovado parcial");
+    expect(result.text).toContain("Selo parcial:");
     expect(git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout).toContain("a.txt");
   });
 
-  test("request with no sealed file is never released automatically: only 'todos sem selo' or cancel", async () => {
+  test("request with no sealed file is refused by default; includeUnapproved:true commits it unsealed", async () => {
     const { h, repo } = await partialRepoHarness(() => ["a.txt"]);
     fs.writeFileSync(path.join(repo, "b.txt"), "bee\n", "utf8");
-    h.setSelectAnswer("Cancelar");
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["b.txt"], message: "work" });
     expect(result.isError).toBe(true);
-    expect(h.selectCalls[0].options.map((option) => option.label)).toEqual(["Commitar todos sem selo", "Cancelar"]);
+    expect(result.text).toContain("includeUnapproved");
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
+    const all = await h.gitTool({ op: "commit", cwd: repo, paths: ["b.txt"], message: "work", includeUnapproved: true });
+    expect(all.isError, all.text).toBe(false);
+    expect(git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout).toContain("b.txt");
   });
 
-  test("unverified without partialPaths stays blocked before any question", async () => {
+  test("unverified without partialPaths stays blocked", async () => {
     const { h, repo } = await partialRepoHarness(() => undefined);
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work" });
     expect(result.isError).toBe(true);
     expect(result.text).toContain("unverified");
-    expect(h.selectCalls.length).toBe(0);
-    expect(h.confirmCalls.length).toBe(0);
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   });
 
@@ -2998,8 +3010,6 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
       const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
       const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "work" });
       expect(result.isError).toBe(true);
-      expect(h.selectCalls.length).toBe(0);
-      expect(h.confirmCalls.length).toBe(0);
       expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
     }
   });
@@ -3014,12 +3024,11 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   });
 
-  test("seal lost during the grouped question aborts before git add", async () => {
-    let partial: unknown = ["a.txt"];
-    const { h, repo } = await partialRepoHarness(() => partial);
-    h.setSelectAnswer("Commitar só os aprovados");
-    h.setSelectHook(() => {
-      partial = ["other.txt"];
+  test("seal lost before execution aborts before git add", async () => {
+    let queries = 0;
+    const { h, repo } = await partialRepoHarness(() => {
+      queries += 1;
+      return queries >= 2 ? ["other.txt"] : ["a.txt"];
     });
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     fs.writeFileSync(path.join(repo, "b.txt"), "bee\n", "utf8");
@@ -3030,25 +3039,27 @@ describe("maestro_git: partial seal (unverified + partialPaths)", () => {
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   });
 
-  test("revision changed during the grouped question aborts before git add", async () => {
-    let revision = "rev-1";
-    const { h, repo } = await partialRepoHarness(() => ["a.txt"], () => revision);
-    h.setSelectAnswer("Commitar só os aprovados");
-    h.setSelectHook(() => {
-      revision = "rev-2";
-    });
+  test("revision changed before execution aborts before git add", async () => {
+    let queries = 0;
+    const { h, repo } = await partialRepoHarness(
+      () => ["a.txt"],
+      () => {
+        queries += 1;
+        return queries >= 2 ? "rev-2" : "rev-1";
+      },
+    );
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     fs.writeFileSync(path.join(repo, "b.txt"), "bee\n", "utf8");
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "b.txt"], message: "work" });
     expect(result.isError).toBe(true);
-    expect(result.text).toContain("revisão do Verdict mudou durante a confirmação");
+    expect(result.text).toContain("revisão do Verdict mudou antes da execução");
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   });
 });
 
 describe("maestro_git: durable approved-commit record at push/pr", () => {
-  test("push lists the real interval; only maestro_git-approved ones lack the warning; empty interval refuses before asking", async () => {
+  test("push lists the real interval; only maestro_git-approved ones lack the warning; empty interval refuses before executing", async () => {
     const { h, repo } = await verifiedRepoHarness(() => ["a.txt"]);
     const bare = tempDir("maestro-bare-");
     expect(git(bare, ["init", "--bare"]).code).toBe(0);
@@ -3064,7 +3075,7 @@ describe("maestro_git: durable approved-commit record at push/pr", () => {
 
     const push = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(push.isError).toBe(false);
-    const message = h.confirmCalls.at(-1)?.message ?? "";
+    const message = push.text;
     const totalNow = git(bare, ["rev-list", "--count", "refs/heads/feature-z"]).stdout.trim();
     expect(message).toContain(`(${totalNow} commit(s))`);
     expect(message).not.toContain("\u001b");
@@ -3076,11 +3087,9 @@ describe("maestro_git: durable approved-commit record at push/pr", () => {
     expect(directLine).toContain("externo, sem registro de aprovação");
     expect(git(bare, ["rev-parse", "--verify", "refs/heads/feature-z"]).code).toBe(0);
 
-    const questions = h.confirmCalls.length;
     const again = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(again.isError).toBe(true);
     expect(again.text).toContain("nada para publicar");
-    expect(h.confirmCalls.length).toBe(questions);
   });
 
   test("pr lists the remote-head interval and warns about the unrecorded ones", async () => {
@@ -3092,25 +3101,25 @@ describe("maestro_git: durable approved-commit record at push/pr", () => {
     pushHeadAsPrFixture(repo, "feature-pr-list");
     const result = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(result.isError).toBe(false);
-    const message = h.confirmCalls.at(-1)?.message ?? "";
+    const message = result.text;
     expect(message).toContain("(1 commit(s))");
     expect(message).toContain("externo, sem registro de aprovação");
     expect(message).toContain("direct work");
+    expect(message).toContain("Estado do Verdict:");
   });
 
   test("a commit including unapproved files is recorded as authorized with reservations, without seal", async () => {
     const { h, repo } = await verifiedRepoHarness(() => ["a.txt"]);
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     fs.writeFileSync(path.join(repo, "b.txt"), "bee\n", "utf8");
-    h.setSelectAnswer("Commitar todos");
-    const committed = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "b.txt"], message: "mixed" });
+    const committed = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt", "b.txt"], message: "mixed", includeUnapproved: true });
     expect(committed.isError).toBe(false);
     const short = git(repo, ["rev-parse", "--short=8", "HEAD"]).stdout.trim();
     expect(git(repo, ["checkout", "-qb", "feature-check"]).code).toBe(0);
     pushHeadAsPrFixture(repo, "feature-check");
     const result = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(result.isError).toBe(false);
-    const line = (h.confirmCalls.at(-1)?.message ?? "").split("\n").find((entry) => entry.startsWith(short)) ?? "";
+    const line = result.text.split("\n").find((entry) => entry.startsWith(short)) ?? "";
     expect(line).toContain("autorizado com ressalvas, sem selo (registro local)");
     expect(line).not.toContain("aprovado integral");
   });
@@ -3135,7 +3144,7 @@ describe("maestro_git: durable registry, real interval and technical failure", (
       authors: [],
       verifier: null,
       reviewer: null,
-      independent: false,
+      independent: true,
       paths: ["a.txt"],
       revision: "rev-restart",
     }));
@@ -3169,7 +3178,7 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     pushHeadAsPrFixture(repo, "feature-restart");
     const pr = await restarted.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError, pr.text).toBe(false);
-    const message = restarted.confirmCalls.at(-1)?.message ?? "";
+    const message = pr.text;
     expect(lineFor(message, hashA.slice(0, 8))).toContain("aprovado integral (registro local)");
     expect(lineFor(message, hashB.slice(0, 8))).toContain("aprovado integral (registro local)");
     expect(message).toContain("aprovado integral: 2");
@@ -3202,7 +3211,7 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     pushHeadAsPrFixture(repo, "feature-check");
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError, pr.text).toBe(false);
-    const message = h.confirmCalls.at(-1)?.message ?? "";
+    const message = pr.text;
     expect(lineFor(message, hash.slice(0, 8))).toContain("externo, sem registro de aprovação (registro local corrompido)");
     expect(message).toContain("nenhum commit recebe selo neste intervalo");
   });
@@ -3217,7 +3226,7 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     pushHeadAsPrFixture(repo, "feature-check");
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError, pr.text).toBe(false);
-    const message = h.confirmCalls.at(-1)?.message ?? "";
+    const message = pr.text;
     expect(lineFor(message, hash.slice(0, 8))).toContain("corrompido");
     expect(lineFor(message, hash.slice(0, 8))).not.toContain("aprovado integral");
   });
@@ -3234,7 +3243,7 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     expect(git(repo, ["commit", "-m", "direct only"]).code).toBe(0);
     const push = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(push.isError, push.text).toBe(false);
-    expect(h.confirmCalls.at(-1)?.message ?? "").toContain("externo sem registro:");
+    expect(push.text).toContain("externo sem registro:");
   });
 
   async function gitHarnessLocal() {
@@ -3243,32 +3252,36 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     return { h, repo };
   }
 
-  test("authentic technicalFailure blocks commit/push/pr before and after confirmation; absence does not", async () => {
+  test("authentic technicalFailure blocks commit/push/pr before and at revalidation; absence does not", async () => {
     const repo = makeRepo();
     const flag = { tf: true };
+    let late = false;
+    let lateQueries = 0;
     const h = await armedHarness({ cwd: repo });
-    h.setVerdictResponder((payload) => ({
-      version: 1,
-      sessionId: payload.sessionId,
-      mode: "on",
-      root: repo,
-      result: flag.tf ? "failed" : "off",
-      reason: "stub",
-      changes: 1,
-      authors: [],
-      verifier: null,
-      reviewer: null,
-      independent: false,
-      paths: [],
-      revision: "rev-tf",
-      ...(flag.tf ? { technicalFailure: true } : {}),
-    }));
+    h.setVerdictResponder((payload) => {
+      const tf = flag.tf || (late && ++lateQueries >= 2);
+      return {
+        version: 1,
+        sessionId: payload.sessionId,
+        mode: "on",
+        root: repo,
+        result: tf ? "failed" : "off",
+        reason: "stub",
+        changes: 1,
+        authors: [],
+        verifier: null,
+        reviewer: null,
+        independent: false,
+        paths: [],
+        revision: "rev-tf",
+        ...(tf ? { technicalFailure: true } : {}),
+      };
+    });
     fs.appendFileSync(path.join(repo, "a.txt"), "more\n", "utf8");
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
     const commit = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "blocked" });
     expect(commit.isError).toBe(true);
     expect(commit.text).toContain("FAIL técnico");
-    expect(h.confirmCalls.length + h.selectCalls.length).toBe(0);
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
 
     const bare = tempDir("maestro-bare-");
@@ -3283,30 +3296,26 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError).toBe(true);
     expect(pr.text).toContain("FAIL técnico");
-    expect(h.confirmCalls.length).toBe(0);
     expect(h.execCalls.some((call) => call.command === "gh")).toBe(false);
     expect(git(bare, ["rev-parse", "--verify", "-q", "refs/heads/feature-tf"]).code).not.toBe(0);
 
-    // The FAIL appears only at the post-confirmation reconference: still blocks.
+    // The FAIL appears only at the fresh revalidation right before executing: still blocks.
     flag.tf = false;
-    h.setConfirmHook(() => {
-      flag.tf = true;
-    });
+    late = true;
     const latePush = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(latePush.isError).toBe(true);
-    expect(latePush.text).toContain("blocked after confirmation");
+    expect(latePush.text).toContain("blocked before execution");
     expect(latePush.text).toContain("FAIL técnico");
     expect(git(bare, ["rev-parse", "--verify", "-q", "refs/heads/feature-tf"]).code).not.toBe(0);
 
     // Absence of technicalFailure is not FAIL: the same push now goes through as external.
-    flag.tf = false;
-    h.setConfirmHook(null);
+    late = false;
     const okPush = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(okPush.isError, okPush.text).toBe(false);
     expect(git(bare, ["rev-parse", "--verify", "-q", "refs/heads/feature-tf"]).code).toBe(0);
   });
 
-  test("push refuses before asking when the destination tip is not an ancestor of HEAD", async () => {
+  test("push refuses before executing when the destination tip is not an ancestor of HEAD", async () => {
     const { h, repo } = await gitHarnessLocal();
     const bare = tempDir("maestro-bare-");
     expect(git(bare, ["init", "--bare"]).code).toBe(0);
@@ -3325,11 +3334,10 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     const push = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(push.isError).toBe(true);
     expect(push.text).toContain("não é ancestral");
-    expect(h.confirmCalls.length).toBe(0);
     expect(git(bare, ["rev-parse", "refs/heads/feature-div"]).stdout.trim()).toBe(publishedTip);
   });
 
-  test("HEAD moving or branch switching during confirmation aborts push; nothing is published", async () => {
+  test("HEAD moving or branch switching before execution aborts push; nothing is published", async () => {
     const { h, repo } = await gitHarnessLocal();
     const bare = tempDir("maestro-bare-");
     expect(git(bare, ["init", "--bare"]).code).toBe(0);
@@ -3338,22 +3346,38 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     fs.appendFileSync(path.join(repo, "a.txt"), "first\n", "utf8");
     expect(git(repo, ["add", "a.txt"]).code).toBe(0);
     expect(git(repo, ["commit", "-m", "first"]).code).toBe(0);
-    h.setConfirmHook(() => {
-      fs.appendFileSync(path.join(repo, "a.txt"), "sneaked\n", "utf8");
-      expect(git(repo, ["add", "a.txt"]).code).toBe(0);
-      expect(git(repo, ["commit", "-m", "sneaked"]).code).toBe(0);
+    // Real harness event: the fresh verdict:query (2nd query of the attempt) fires
+    // immediately before the push fingerprint is re-resolved.
+    let queries = 0;
+    let armed = false;
+    let mode: "sneak" | "switch" = "sneak";
+    h.setVerdictResponder(() => {
+      queries += 1;
+      if (armed && queries === 2) {
+        armed = false;
+        if (mode === "sneak") {
+          fs.appendFileSync(path.join(repo, "a.txt"), "sneaked\n", "utf8");
+          expect(git(repo, ["add", "a.txt"]).code).toBe(0);
+          expect(git(repo, ["commit", "-m", "sneaked"]).code).toBe(0);
+        } else {
+          expect(git(repo, ["checkout", "-qb", "feature-other"]).code).toBe(0);
+        }
+      }
+      return null;
     });
+    queries = 0;
+    armed = true;
     const moved = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(moved.isError).toBe(true);
-    expect(moved.text).toContain("mudou durante a confirmação");
+    expect(moved.text).toContain("mudou antes da execução");
     expect(git(bare, ["rev-parse", "--verify", "-q", "refs/heads/feature-move"]).code).not.toBe(0);
 
-    h.setConfirmHook(() => {
-      expect(git(repo, ["checkout", "-qb", "feature-other"]).code).toBe(0);
-    });
+    mode = "switch";
+    queries = 0;
+    armed = true;
     const switched = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(switched.isError).toBe(true);
-    expect(switched.text).toContain("mudou durante a confirmação");
+    expect(switched.text).toContain("mudou antes da execução");
     expect(git(bare, ["rev-parse", "--verify", "-q", "refs/heads/feature-move"]).code).not.toBe(0);
     expect(git(bare, ["rev-parse", "--verify", "-q", "refs/heads/feature-other"]).code).not.toBe(0);
   });
@@ -3371,7 +3395,7 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     expect(git(repo, ["commit", "-m", "only new work"]).code).toBe(0);
     const push = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(push.isError, push.text).toBe(false);
-    const message = h.confirmCalls.at(-1)?.message ?? "";
+    const message = push.text;
     expect(message).toContain("(1 commit(s))");
     expect(message).toContain("branch nova no remoto");
     expect(lineFor(message, root.slice(0, 8))).toBe("");
@@ -3390,7 +3414,7 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     expect(git(repo, ["commit", "-m", "local only work"]).code).toBe(0);
     const pr = await h.gitTool({ op: "pr", cwd: repo, title: "T", body: "B", base: "main" });
     expect(pr.isError, pr.text).toBe(false);
-    const message = h.confirmCalls.at(-1)?.message ?? "";
+    const message = pr.text;
     expect(message).toContain("(1 commit(s))");
     expect(message).toContain("published one");
     expect(message).not.toContain("local only work");
@@ -3420,7 +3444,6 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     expect(divergent.isError).toBe(true);
     expect(divergent.text).toContain("diferem");
     expect(divergent.text).not.toContain("github.com");
-    expect(h.confirmCalls.length).toBe(0);
     // Multiple push URLs.
     expect(git(repo, ["remote", "set-url", "--push", "origin", "https://github.com/bsk-iT/maestro-fixture.git"]).code).toBe(0);
     expect(git(repo, ["remote", "set-url", "--push", "--add", "origin", "https://github.com/other/repo.git"]).code).toBe(0);
@@ -3428,11 +3451,10 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     expect(multiple.isError).toBe(true);
     expect(multiple.text).toContain("único");
     expect(multiple.text).not.toContain("github.com");
-    expect(h.confirmCalls.length).toBe(0);
     expect(git(bare, ["rev-parse", "--verify", "-q", "refs/heads/feature-urls"]).code).not.toBe(0);
   });
 
-  test("destination URL swapped during confirmation aborts push even with the same tip; push pins the confirmed hash and sends no tags", async () => {
+  test("destination URL swapped before execution aborts push even with the same tip; push pins the resolved hash and sends no tags", async () => {
     const { h, repo } = await gitHarnessLocal();
     const bare = tempDir("maestro-bare-");
     expect(git(bare, ["init", "--bare"]).code).toBe(0);
@@ -3448,18 +3470,24 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     expect(git(repo, ["tag", "-a", "-m", "annotated release", "v-pin"]).code).toBe(0);
     const tagObject = git(repo, ["rev-parse", "v-pin"]).stdout.trim();
     const bareFwd = bare.replace(/\\/g, "/");
-    h.setConfirmHook(() => {
-      expect(git(repo, ["config", `url.${bareFwd}.insteadOf`, "https://github.com/swapped/repo.git"]).code).toBe(0);
-      expect(git(repo, ["remote", "set-url", "origin", "https://github.com/swapped/repo.git"]).code).toBe(0);
+    // Real harness event: swap the destination during the fresh verdict:query,
+    // immediately before the push fingerprint is re-resolved.
+    let queries = 0;
+    h.setVerdictResponder(() => {
+      queries += 1;
+      if (queries === 2) {
+        expect(git(repo, ["config", `url.${bareFwd}.insteadOf`, "https://github.com/swapped/repo.git"]).code).toBe(0);
+        expect(git(repo, ["remote", "set-url", "origin", "https://github.com/swapped/repo.git"]).code).toBe(0);
+      }
+      return null;
     });
     const swapped = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(swapped.isError).toBe(true);
-    expect(swapped.text).toContain("mudou durante a confirmação");
+    expect(swapped.text).toContain("mudou antes da execução");
     expect(swapped.text).not.toContain("github.com");
     expect(git(bare, ["rev-parse", "--verify", "-q", "refs/heads/feature-pin"]).code).not.toBe(0);
 
-    // Restore the confirmed destination: push must pin the hash and send no tags.
-    h.setConfirmHook(null);
+    // Restore the resolved destination: push must pin the hash and send no tags.
     expect(git(repo, ["config", `url.${bareFwd}.insteadOf`, "https://github.com/bsk-iT/maestro-fixture.git"]).code).toBe(0);
     expect(git(repo, ["remote", "set-url", "origin", "https://github.com/bsk-iT/maestro-fixture.git"]).code).toBe(0);
     const push = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
@@ -3492,7 +3520,7 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     expect(git(repo, ["commit", "-m", "new work"]).code).toBe(0);
     const push = await h.gitTool({ op: "push", cwd: repo, remote: "origin" });
     expect(push.isError, push.text).toBe(false);
-    const message = h.confirmCalls.at(-1)?.message ?? "";
+    const message = push.text;
     expect(message).toContain("Limite conservador");
     expect(message).toContain("não estão no objeto local");
     expect(git(bare, ["rev-parse", "--verify", "-q", "refs/heads/feature-new2"]).code).toBe(0);
@@ -3518,7 +3546,6 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     expect(push.text).toContain("não está no objeto local");
     expect(push.text).toContain("git fetch origin");
     expect(push.text).not.toContain("github.com");
-    expect(h.confirmCalls.length).toBe(0);
   });
 
   test("pr with a non-local base tip: fetch instruction before any gh call", async () => {
@@ -3544,7 +3571,6 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     expect(pr.text).toContain("git fetch origin");
     expect(pr.text).not.toContain("github.com");
     expect(h.execCalls.some((call) => call.command === "gh")).toBe(false);
-    expect(h.confirmCalls.length).toBe(0);
   });
 
   test("technicalFailure on a verified sub-root still blocks (checked after relation, before the sub-root seal)", async () => {
@@ -3575,7 +3601,6 @@ describe("maestro_git: durable registry, real interval and technical failure", (
     const commit = await h.gitTool({ op: "commit", cwd: repo, paths: ["a.txt"], message: "blocked" });
     expect(commit.isError).toBe(true);
     expect(commit.text).toContain("FAIL técnico");
-    expect(h.confirmCalls.length + h.selectCalls.length).toBe(0);
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   });
 });
@@ -4059,6 +4084,281 @@ describe("subagent git barrier", () => {
     expect((await a.toolCall("bash", { command: "git commit -m x" }, { ctx: sub })).blocked).toBe(false);
   });
 });
+describe("generated copies checkout exemption", () => {
+  const DLL_COPIES = [
+    { path: "RebuildClient/Assets/Data/GameConfig.dll", source: "RoRebuildServer/GameConfig/bin/Release/netstandard2.0/GameConfig.dll" },
+    { path: "RebuildClient/Assets/Data/RebuildSharedData.dll", source: "RoRebuildServer/RebuildSharedData/bin/Release/netstandard2.1/RebuildSharedData.dll" },
+  ];
+
+  function dllFixture(catalogCopies: unknown = DLL_COPIES) {
+    const vault = makeVault();
+    const repo = nonTempDir();
+    const write = (rel: string, body: string): void => {
+      const abs = path.join(repo, ...rel.split("/"));
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, body, "utf8");
+    };
+    expect(git(repo, ["init", "-b", "main"]).code).toBe(0);
+    expect(git(repo, ["config", "user.email", "test@example.invalid"]).code).toBe(0);
+    expect(git(repo, ["config", "user.name", "Maestro Test"]).code).toBe(0);
+    write("a.txt", "one\n");
+    write(".gitignore", "RoRebuildServer/GameConfig/bin/\nRoRebuildServer/RebuildSharedData/bin/\n");
+    for (const copy of DLL_COPIES) write(copy.path, `committed:${copy.path}\n`);
+    expect(git(repo, ["add", "-A"]).code).toBe(0);
+    expect(git(repo, ["commit", "-m", "dlls"]).code).toBe(0);
+    for (const copy of DLL_COPIES) write(copy.source, `committed:${copy.path}\n`);
+    writeCatalog(vault, { projects: [{ name: "DllProjZx", root: repo, generatedCopies: catalogCopies }] });
+    const build = (version: string): void => {
+      for (const copy of DLL_COPIES) {
+        write(copy.source, `${version}:${copy.path}\n`);
+        write(copy.path, `${version}:${copy.path}\n`);
+      }
+    };
+    const commandFor = (root: string, paths: string[]): string => `git -C ${fwd(root)} checkout -- ${paths.join(" ")}`;
+    const exact = (root: string = repo): string => commandFor(root, DLL_COPIES.map((copy) => copy.path));
+    const runCheckout = (): void => {
+      expect(git(repo, ["checkout", "--", ...DLL_COPIES.map((copy) => copy.path)]).code).toBe(0);
+    };
+    const dirtyClean = (): string => git(repo, ["status", "--porcelain", "--", ...DLL_COPIES.map((copy) => copy.path)]).stdout.trim();
+    return { vault, repo, write, build, commandFor, exact, runCheckout, dirtyClean };
+  }
+
+  test("exact form allowed for main and sub (sub cwd = project), repeatedly after rebuilds and when clean", async () => {
+    const fx = dllFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const subCtx = h.makeCtx({ agentKind: "sub", cwd: fx.repo, parentId: "session-a" });
+    fx.build("build1");
+    expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(false);
+    expect((await h.toolCall("bash", { command: fx.exact() }, { ctx: subCtx })).blocked).toBe(false);
+    fx.runCheckout();
+    expect(fx.dirtyClean()).toBe("");
+    // Already clean: checkout is a no-op, stays allowed even though the build output differs.
+    expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(false);
+    // Repeated build: new accidental copies, allowed again.
+    fx.build("build2");
+    expect((await h.toolCall("bash", { command: fx.exact() }, { ctx: subCtx })).blocked).toBe(false);
+    fx.runCheckout();
+    expect(fx.dirtyClean()).toBe("");
+  });
+
+  test("subset allowed; non-coincident, staged, extra/source paths, chaining and other roots stay blocked", async () => {
+    const fx = dllFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const subCtx = h.makeCtx({ agentKind: "sub", cwd: fx.repo, parentId: "session-a" });
+    const paths = DLL_COPIES.map((copy) => copy.path).join(" ");
+    fx.build("build1");
+    // Non-coincident copy is not an accidental build copy.
+    fx.write(DLL_COPIES[0].source, "other\n");
+    expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+    expect((await h.toolCall("bash", { command: fx.exact() }, { ctx: subCtx })).blocked).toBe(true);
+    fx.build("build1");
+    // A subset of registered paths is allowed; the build source as checkout path is not.
+    expect((await h.toolCall("bash", { command: fx.commandFor(fx.repo, [DLL_COPIES[0].path]) })).blocked).toBe(false);
+    expect((await h.toolCall("bash", { command: fx.commandFor(fx.repo, [DLL_COPIES[0].source]) })).blocked).toBe(true);
+    // Staged copies are never restored.
+    expect(git(fx.repo, ["add", "--", ...DLL_COPIES.map((copy) => copy.path)]).code).toBe(0);
+    expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+    expect(git(fx.repo, ["reset", "-q", "--", ...DLL_COPIES.map((copy) => copy.path)]).code).toBe(0);
+    const blockedCmds = [
+      `${fx.exact()} a.txt`,
+      `${fx.exact()} && git status`,
+      `${fx.exact()}; echo x`,
+      `env FOO=1 ${fx.exact()}`,
+      `${fx.exact()} > out.txt`,
+      `git -C ${fwd(fx.repo)} checkout --force -- ${paths}`,
+      `git -C ${fwd(fx.repo)} checkout -- RebuildClient/Assets/Data/*.dll`,
+      `git -C '${fwd(fx.repo)}' checkout -- ${paths}`,
+      `git -C ${fwd(fx.repo)}/RebuildClient checkout -- ${paths}`,
+      fx.commandFor(fx.repo, ["."]),
+      `git -C ${fwd(fx.repo)} checkout -b topic`,
+      `git -C ${fwd(fx.repo)} restore -- ${paths}`,
+      `echo $( ${fx.exact()} )`,
+    ];
+    for (const command of blockedCmds) {
+      expect((await h.toolCall("bash", { command })).blocked, command).toBe(true);
+    }
+    // eval keeps its generic block even for the exact form.
+    expect(
+      (await h.toolCall("eval", { language: "js", code: `await sh(${JSON.stringify(fx.exact())})` }, { ctx: subCtx })).blocked,
+    ).toBe(true);
+    // Other root: no vault-catalog entry; the target repo's own catalog is never trusted.
+    const other = dllFixture();
+    other.build("build1");
+    writeCatalog(other.repo, { projects: [{ name: "DllProjZx", root: other.repo, generatedCopies: DLL_COPIES }] });
+    const otherSubCtx = h.makeCtx({ agentKind: "sub", cwd: other.repo, parentId: "session-a" });
+    expect((await h.toolCall("bash", { command: fx.exact(other.repo) })).blocked).toBe(true);
+    expect((await h.toolCall("bash", { command: fx.exact(other.repo) }, { ctx: otherSubCtx })).blocked).toBe(true);
+  });
+
+  test("skip-worktree and assume-unchanged hide state, so a clean diff never exempts", async () => {
+    const fx = dllFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const paths = DLL_COPIES.map((copy) => copy.path);
+    fx.build("build1");
+    expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(false);
+    expect(git(fx.repo, ["update-index", "--skip-worktree", "--", ...paths]).code).toBe(0);
+    expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+    expect(git(fx.repo, ["update-index", "--no-skip-worktree", "--", ...paths]).code).toBe(0);
+    expect(git(fx.repo, ["update-index", "--assume-unchanged", "--", ...paths]).code).toBe(0);
+    expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+    expect(git(fx.repo, ["update-index", "--no-assume-unchanged", "--", ...paths]).code).toBe(0);
+    expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(false);
+  });
+
+  test("junction segment in the source path never exempts (Windows)", async () => {
+    if (process.platform !== "win32") return;
+    const fx = dllFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const subCtx = h.makeCtx({ agentKind: "sub", cwd: fx.repo, parentId: "session-a" });
+    fx.build("build1");
+    const outside = tempDir("maestro-junction-out-");
+    fs.writeFileSync(path.join(outside, "GameConfig.dll"), "build1:RebuildClient/Assets/Data/GameConfig.dll\n", "utf8");
+    const link = path.join(fx.repo, "RoRebuildServer", "GameConfig", "bin", "Release", "netstandard2.0");
+    fs.rmSync(link, { recursive: true, force: true });
+    try {
+      fs.symlinkSync(outside, link, "junction");
+      expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+      expect((await h.toolCall("bash", { command: fx.exact() }, { ctx: subCtx })).blocked).toBe(true);
+    } finally {
+      try {
+        fs.rmdirSync(link);
+      } catch {
+        // Junction already gone.
+      }
+    }
+  });
+
+  test("redirecting inherited environment cancels the exemption (GIT_* and shell startup files)", async () => {
+    const fx = dllFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const subCtx = h.makeCtx({ agentKind: "sub", cwd: fx.repo, parentId: "session-a" });
+    fx.build("build1");
+    const keys = [
+      "GIT_DIR",
+      "GIT_WORK_TREE",
+      "GIT_INDEX_FILE",
+      "GIT_OBJECT_DIRECTORY",
+      "GIT_CONFIG_COUNT",
+      "GIT_CONFIG_KEY_0",
+      "GIT_CONFIG_VALUE_0",
+      "GIT_NAMESPACE",
+      "GIT_EXTERNAL_DIFF",
+      "GIT_CONFIG_PARAMETERS",
+      "git_dir",
+      "git_work_tree",
+      "git_config_count",
+      "git_config_key_0",
+      "git_config_value_0",
+      "bash_env",
+      "BASH_FUNC_git%%",
+      "BASH_ENV",
+      "ENV",
+      "ZDOTDIR",
+    ];
+    const saved = new Map(keys.map((key) => [key, process.env[key]]));
+    const clearEnv = (): void => {
+      for (const key of keys) delete process.env[key];
+    };
+    clearEnv();
+    try {
+      expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(false);
+      const cases: [string, string][] = [
+        ["GIT_DIR", fx.repo],
+        ["GIT_WORK_TREE", fx.repo],
+        ["GIT_INDEX_FILE", path.join(fx.repo, ".git", "index")],
+        ["GIT_OBJECT_DIRECTORY", fx.repo],
+        ["GIT_NAMESPACE", "evil"],
+        ["GIT_EXTERNAL_DIFF", path.join(fx.repo, "evil.sh")],
+        ["BASH_ENV", path.join(fx.repo, "evil.sh")],
+        ["ENV", path.join(fx.repo, "evil.sh")],
+        ["ZDOTDIR", fx.repo],
+      ];
+      for (const [key, value] of cases) {
+        process.env[key] = value;
+        expect((await h.toolCall("bash", { command: fx.exact() })).blocked, key).toBe(true);
+        expect((await h.toolCall("bash", { command: fx.exact() }, { ctx: subCtx })).blocked, key).toBe(true);
+        clearEnv();
+      }
+      process.env.GIT_CONFIG_COUNT = "1";
+      process.env.GIT_CONFIG_KEY_0 = "core.worktree";
+      process.env.GIT_CONFIG_VALUE_0 = fx.repo;
+      expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+      clearEnv();
+      // An exported `git` shell function would replace the verified literal command.
+      process.env["BASH_FUNC_git%%"] = "() { return 42; }";
+      expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+      expect((await h.toolCall("bash", { command: fx.exact() }, { ctx: subCtx })).blocked).toBe(true);
+      clearEnv();
+      // Windows env keys keep their spelling and git honors them case-insensitively.
+      if (process.platform === "win32") {
+        process.env["git_dir"] = fx.repo;
+        expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+        clearEnv();
+        process.env["git_config_count"] = "1";
+        process.env["git_config_key_0"] = "core.worktree";
+        process.env["git_config_value_0"] = fx.repo;
+        expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+        clearEnv();
+        process.env["bash_env"] = path.join(fx.repo, "evil.sh");
+        expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+        clearEnv();
+      }
+      // Presence counts even when empty (`GIT_DIR=''` breaks git), while benign
+      // host vars cannot redirect anything and stay allowed.
+      process.env.GIT_DIR = "";
+      expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+      clearEnv();
+      process.env.GIT_PAGER = "cat";
+      process.env.GIT_EDITOR = "true";
+      expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(false);
+      clearEnv();
+    } finally {
+      clearEnv();
+      for (const [key, value] of saved) {
+        if (value !== undefined) process.env[key] = value;
+      }
+    }
+    expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(false);
+  });
+
+  test("generatedCopies with an internal space never exempt (impossible literal command)", async () => {
+    const fx = dllFixture([{ path: "RebuildClient/Assets/Data/My File.dll", source: "build/GameConfig.dll" }]);
+    const h = await armedHarness({ cwd: fx.vault });
+    fx.build("build1");
+    expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+    const located = await h.locateTool({ name: "DllProjZx" });
+    expect(located.isError).toBe(false);
+    expect(located.candidates).toEqual([fx.repo]);
+    h.notices.length = 0;
+    await h.command("maestro", "doctor");
+    expect(h.statusText()).toContain("generatedCopies");
+  });
+
+  test("discovery injection carries the exact restore command for the detected project", async () => {
+    const fx = dllFixture();
+    const h = await armedHarness({ cwd: fx.vault });
+    const results = await h.emit("before_agent_start", { prompt: "mexe no DllProjZx", systemPrompt: ["BASE"] });
+    const promptValue = recordOf(results[0])?.systemPrompt;
+    const joined = Array.isArray(promptValue) ? promptValue.filter((block): block is string => typeof block === "string").join("\n") : "";
+    expect(joined).toContain(`git -C ${fwd(fx.repo)} checkout -- ${DLL_COPIES.map((copy) => copy.path).join(" ")}`);
+    expect(joined).toContain("before no-mistakes");
+    expect(joined).toContain("Never hand-edit");
+  });
+
+  test("invalid generatedCopies never exempt, entry still resolves and doctor reports it", async () => {
+    const fx = dllFixture([{ path: "../escape.dll", source: "build/x.dll" }]);
+    const h = await armedHarness({ cwd: fx.vault });
+    fx.build("build1");
+    expect((await h.toolCall("bash", { command: fx.exact() })).blocked).toBe(true);
+    const located = await h.locateTool({ name: "DllProjZx" });
+    expect(located.isError).toBe(false);
+    expect(located.candidates).toEqual([fx.repo]);
+    h.notices.length = 0;
+    await h.command("maestro", "doctor");
+    expect(h.statusText()).toContain("generatedCopies");
+  });
+});
+
 describe("maestro task route markers", () => {
   const agentAt = (input: unknown, index?: number): unknown => {
     const rec = recordOf(input);
@@ -4588,7 +4888,6 @@ describe("maestro_fleet", () => {
     await h.command("maestro", "stop");
     expect(h.statusText()).toContain("parado");
     expect(h.cancelCalls).toEqual(["job-a1"]);
-    expect(h.confirmCalls.length).toBe(0);
   });
 
   test("a resumed agent counts as running again and a verifier never defines target state", async () => {
@@ -4651,12 +4950,10 @@ describe("maestro_fleet", () => {
     const commitA = await h.gitTool({ op: "commit", cwd: repoA, paths: ["code.ts"], message: "a" });
     expect(commitA.isError).toBe(false);
     expect(git(repoA, ["rev-parse", "HEAD"]).stdout).not.toBe(headA);
-    expect(h.confirmCalls.length).toBe(1);
     const commitB = await h.gitTool({ op: "commit", cwd: repoB, paths: ["code.ts"], message: "b" });
     expect(commitB.isError).toBe(true);
     expect(commitB.text).toContain("pending");
     expect(git(repoB, ["rev-parse", "HEAD"]).stdout).toBe(headB);
-    expect(h.confirmCalls.length).toBe(1);
     expect(queriedRoots.some((root) => sameRepo(root, repoA))).toBe(true);
     expect(queriedRoots.some((root) => sameRepo(root, repoB))).toBe(true);
   });
@@ -4943,7 +5240,6 @@ describe("maestro_git: verdict roots", () => {
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["packages/app/code.ts"], message: "sub" });
     expect(result.isError).toBe(true);
     expect(result.text).toContain("pending");
-    expect(h.confirmCalls.length).toBe(0);
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).toBe(headBefore);
   });
 
@@ -4972,8 +5268,6 @@ describe("maestro_git: verdict roots", () => {
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["packages/app/code.ts"], message: "sub ok" });
     expect(result.isError).toBe(false);
     expect(result.text).not.toContain("fora da revisão");
-    expect(h.confirmCalls.length).toBe(1);
-    expect(h.selectCalls.length).toBe(0);
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).not.toBe(headBefore);
   });
 
@@ -5010,7 +5304,6 @@ describe("maestro_git: verdict roots", () => {
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["code.ts"], message: "contida" });
     expect(result.isError).toBe(false);
-    expect(h.selectCalls.length).toBe(0);
     expect(git(repo, ["rev-parse", "HEAD"]).stdout).not.toBe(headBefore);
   });
 
@@ -5288,18 +5581,22 @@ describe("composition with the real Verdict", () => {
     }
   }, 30000);
 
-  test.skipIf(!fs.existsSync(verdictPath))("real Verdict: a change during confirmation makes the re-query answer pending and aborts", async () => {
+  test.skipIf(!fs.existsSync(verdictPath))("real Verdict: a change before execution makes the re-query answer pending and aborts", async () => {
     const { h, repo } = await composed("maestro-first");
-    // Clean repo: the question shows with the "sem aprovação" warning;
-    // an unattributed write during it has no confirmed author and no single technical review was
-    // requested yet, so the re-query stays pending (the review may still be requested at turn end).
+    // Clean repo at the first gate query ("sem aprovação" warning path); an unattributed
+    // write lands right after that first verdict:query answer (real bus event, listener
+    // registered after the Verdict's own), so the fresh re-query before executing stays
+    // pending (no confirmed author, no single technical review requested yet).
     expect(git(repo, ["add", "code.ts"]).code).toBe(0);
     expect(git(repo, ["commit", "-m", "add code"]).code).toBe(0);
-    h.setConfirmHook(() => {
-      fs.appendFileSync(path.join(repo, "code.ts"), "during\n", "utf8");
+    let queries = 0;
+    const off = h.pi.events.on("verdict:query", () => {
+      queries += 1;
+      if (queries === 1) fs.appendFileSync(path.join(repo, "code.ts"), "during\n", "utf8");
     });
     const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
     const result = await h.gitTool({ op: "commit", cwd: repo, paths: ["code.ts"], message: "work" });
+    if (typeof off === "function") off();
     expect(result.isError).toBe(true);
     expect(result.text).toContain("pending");
     expect(result.text).toContain("Nothing was executed");
@@ -5349,8 +5646,6 @@ describe("composition with the real Verdict", () => {
       fs.writeFileSync(path.join(fx.vault, "nota.md"), "nota\n", "utf8");
       q = queryOne(h);
       expect(Number(q.changes), order).toBe(swept);
-      expect(h.confirmCalls.length, order).toBe(0);
-      expect(h.selectCalls.length, order).toBe(0);
     }
   }, 30000);
 
@@ -5370,8 +5665,6 @@ describe("composition with the real Verdict", () => {
       const q = queryOne(h);
       expect(fwd(String(q.root)), order).toBe(fwd(repo));
       expect(q.pinned, order).toBe(true);
-      expect(h.confirmCalls.length, order).toBe(0);
-      expect(h.selectCalls.length, order).toBe(0);
     }
   }, 30000);
 
@@ -5448,17 +5741,13 @@ describe("composition with the real Verdict", () => {
       const publish = await h.gitTool({ op: "commit", cwd: repo, paths: ["code.ts"], message: "work" });
       expect(publish.isError, order).toBe(true);
       expect(publish.text, order).toContain("pending");
-      expect(publish.text, order).toContain("nothing was asked or executed");
+      expect(publish.text, order).toContain("nothing was executed");
       expect(git(repo, ["rev-parse", "HEAD"]).stdout, order).toBe(headBefore);
 
       // First stop: the single technical review goes back to the model, never to a human dialog.
-      let questions = h.confirmCalls.length + h.selectCalls.length;
       await h.stop();
-      expect(h.confirmCalls.length + h.selectCalls.length, order).toBe(questions);
       // Second stop: terminal unverified, no insistence; once sees it settled and disarms.
-      questions = h.confirmCalls.length + h.selectCalls.length;
       await h.stop();
-      expect(h.confirmCalls.length + h.selectCalls.length, order).toBe(questions);
       q = queryOne(h);
       expect(q.result, order).toBe("unverified");
       const after = await h.gitTool({ op: "commit", cwd: repo, paths: ["code.ts"], message: "work" });
@@ -5507,7 +5796,6 @@ describe("composition with the real Verdict", () => {
 
       const headA = git(repoA, ["rev-parse", "HEAD"]).stdout;
       const headB = git(repoB, ["rev-parse", "HEAD"]).stdout;
-      const questions = h.confirmCalls.length + h.selectCalls.length;
       const commitA = await h.gitTool({ op: "commit", cwd: repoA, paths: ["code.ts"], message: "a" });
       expect(commitA.isError, order).toBe(false);
       expect(git(repoA, ["rev-parse", "HEAD"]).stdout, order).not.toBe(headA);
@@ -5515,8 +5803,6 @@ describe("composition with the real Verdict", () => {
       expect(commitB.isError, order).toBe(true);
       expect(commitB.text, order).toContain("pending");
       expect(git(repoB, ["rev-parse", "HEAD"]).stdout, order).toBe(headB);
-      // B was refused before any confirmation; only A's question was asked.
-      expect(h.confirmCalls.length + h.selectCalls.length, order).toBe(questions + 1);
     }
   }, 60000);
 
@@ -5538,9 +5824,7 @@ describe("composition with the real Verdict", () => {
 
       await approveRoot(h, vault, repoA, "A");
       // No session_stop between A's receipt approval and the switch: the turn never ended.
-      expect(h.confirmCalls.length + h.selectCalls.length, order).toBe(0);
       await approveRoot(h, vault, repoB, "B");
-      expect(h.confirmCalls.length + h.selectCalls.length, order).toBe(0);
 
       const qA = h.queryBus("session-a", repoA).map(recordOf);
       expect(qA.length, order).toBe(1);
@@ -5616,11 +5900,9 @@ describe("composition with the real Verdict", () => {
         expect(fwd(String(queryOne(h).root)), label).toBe(fwd(repo));
 
         const headBefore = git(repo, ["rev-parse", "HEAD"]).stdout;
-        const questions = h.confirmCalls.length + h.selectCalls.length;
         const refused = await h.gitTool({ op: "commit", cwd: repo, paths: ["pkg/s.ts"], message: "pkg sem revisão" });
         expect(refused.isError, label).toBe(true);
         expect(refused.text, label).toContain("pending");
-        expect(h.confirmCalls.length + h.selectCalls.length, label).toBe(questions);
         expect(git(repo, ["rev-parse", "HEAD"]).stdout, label).toBe(headBefore);
 
         // Revisada aceita: na raiz resolvida (root-first) ou na raiz do pacote (pkg-first).

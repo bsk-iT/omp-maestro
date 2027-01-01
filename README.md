@@ -24,7 +24,7 @@
 Pedir ao modelo para "só coordenar" não impede que ele edite tudo sozinho. O Maestro impede: com ele ligado, o agente principal planeja, delega e confere, e as ferramentas de código ficam com os subagentes.
 
 - **Bloqueio de verdade:** a política nega por padrão e, a cada recusa, diz ao modelo o que fazer no lugar.
-- **Git com a sua confirmação:** branch, commit, push e PR passam por uma ferramenta própria, que pergunta antes de executar.
+- **Git automático quando você pede:** branch, commit, push e PR passam por uma ferramenta própria e executam sem nova pergunta (inclusive headless) — nada começa sem o seu pedido, e os gates do Verdict, a revalidação logo antes de executar e os avisos no resultado continuam valendo.
 - **Leve:** uma extensão TypeScript, sem servidor e sem dependências. Desligado, não injeta nada no contexto nem bloqueia nada.
 
 ## Recursos
@@ -34,7 +34,7 @@ Pedir ao modelo para "só coordenar" não impede que ele edite tudo sozinho. O M
 | Coordenação | o principal delega com `task`, acompanha, pergunta e mantém notas do Obsidian; shell, edição e leitura de código ficam bloqueados para ele. Exceção: se o `verifier` cair por falha do provedor e o Verdict liberar o principal como revisor, ele pode ler código e rodar testes, mas não editar |
 | Roteamento de delegação | cabeçalho estrito no início do item (`Project root:` + marcação `bulk-read`/`code-write`). O Maestro fixa só `agent` (`scout`/`sonic`), nunca `model` |
 | `maestro_git` | `status`, `diff`, `log`, `branch`, `commit`, `push` e `pr`, sem shell, sem `force` e sem push direto em `main` ou `master` |
-| Conferência do commit | com uma aprovação do Verdict, compara os arquivos pedidos com os aprovados; se algum estiver fora, você escolhe entre só os aprovados (quando houver), todos ou cancelar. Com o Verdict `unverified` por autoria incerta, um selo parcial pode aprovar só o subconjunto atribuído — você pode commitar só esse subconjunto com selo, ou tudo sem selo |
+| Conferência do commit | com uma aprovação do Verdict, compara os arquivos pedidos com os aprovados; se algum estiver fora, por padrão commita só os aprovados e avisa os demais no resultado — incluir o resto exige pedir explicitamente (`includeUnapproved:true`), e esses entram sem selo, nunca como aprovados. Com o Verdict `unverified` por autoria incerta, um selo parcial aprova só o subconjunto atribuído, com a mesma regra. Se o Verdict responder `verified` com `independent:false` (inclusive sem `reviewer`, ex.: auto-revisão após falha do provedor), o resultado mostra a ressalva e o registro durável grava sem selo integral |
 | Aviso no push/PR | calcula o intervalo real de commits do destino (refs frescas do remoto, nunca as locais defasadas) e classifica cada um pelo registro local durável: aprovado integral, subconjunto aprovado, autorizado com ressalvas (sem selo) ou externo sem registro. O destino é validado e fixado (URL único fetch=push, nunca exibida) e o PR usa `gh --repo` fixo. Mudanças locais pendentes fora do intervalo não entram nem bloqueiam; um FAIL técnico vigente do Verdict bloqueia commit, push e PR |
 | Barreira nos subagentes | bloqueia no shell deles os comandos comuns de Git que gravam, publicam ou descartam trabalho; leitura, `git add`, testes e compilação continuam livres |
 | Descoberta do projeto | você só diz o nome da pasta (ex.: "continue o OpenRO") e o Maestro acha a raiz exata nas pastas `Projetos` conhecidas ou no catálogo local opcional. Cada delegação abre com `Project root: <caminho absoluto>`; nome ambíguo nunca é chutado nem perguntado |
@@ -48,12 +48,14 @@ Fora das pastas `Projetos`, declare projetos em `.omp/projects.json` na sessão 
 {"projects":[{"name":"OpenRO","root":"E:/Projetos/OpenRO","aliases":["ro-local"]}]}
 ```
 
+Uma entrada pode declarar `generatedCopies` — arquivos rastreados que o build regenera e copia (ex.: DLLs): `{"path":"RebuildClient/Assets/Data/GameConfig.dll","source":"RoRebuildServer/GameConfig/bin/Release/netstandard2.0/GameConfig.dll"}` (relativos com `/`, sem espaço, glob ou escape; inválido perde só as cópias e aparece no doctor). Com isso, o bloco injetado orienta o coordenador a restaurar só cópias acidentais pós-build, antes do no-mistakes, com o comando literal inteiro `git -C <raiz> checkout -- <paths>` — permitido ao principal e a subagentes só quando a cópia é byte-idêntica à saída de build ignorada da mesma raiz (ou já limpa), sem stage/conflito, skip-worktree ou elo simbólico, e sem ambiente redirecionador (`GIT_DIR` e congêneres, `GIT_CONFIG_*`, `BASH_ENV` etc.). Saída intencional e execução ativa nunca são substituídas por essa via.
+
 ## Como funciona
 
 1. `/maestro once` liga o modo.
 2. O principal divide o pedido e delega a investigação, o código e os testes a subagentes `task`, abrindo cada tarefa de executor com a linha `Project root: <diretório absoluto>` da rodada (uma raiz por rodada).
 3. Com o [omp-verdict](https://github.com/bsk-iT/omp-verdict) ativo, o `verifier` revisa a entrega.
-4. Você confirma o commit, o push e o PR.
+4. Quando você pede, o principal publica commit, push e PR pelo `maestro_git` sem nova pergunta — com os avisos no resultado. Com no-mistakes, `axi run --yes --intent ...` / `axi respond --yes` só roda quando o pipeline foi pedido, sem FAIL técnico vigente e respeitando a custody; quem publica pelo pipeline não publica de novo pelo `maestro_git`.
 
 O Verdict é opcional. Sem ele, o Maestro coordena normalmente e avisa que não há aprovação independente.
 

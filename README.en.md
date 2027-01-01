@@ -24,7 +24,7 @@
 Telling a model to "just coordinate" does not stop it from editing everything itself. Maestro does: while it is on, the main agent plans, delegates and checks, and the coding tools belong to the subagents.
 
 - **Actual blocking:** the policy denies by default, and every refusal tells the model what to do instead.
-- **Git with your confirmation:** branch, commit, push and PR go through a dedicated tool that asks before running.
+- **Automatic Git when you ask:** branch, commit, push and PR go through a dedicated tool and run with no new prompt (headless included) — nothing starts without your request, and the Verdict gates, the revalidation right before executing and the warnings in the result still hold.
 - **Light:** one TypeScript extension, no server, no dependencies. When off, it adds nothing to the context and blocks nothing.
 
 The extension's questions to the user are in Portuguese.
@@ -36,7 +36,7 @@ The extension's questions to the user are in Portuguese.
 | Coordination | the main agent delegates with `task`, follows up, asks questions and keeps Obsidian notes; shell, code editing and code reading are blocked for it. Exception: if the `verifier` fails because of a provider error and Verdict allows the main agent to review, it may read code and run tests, but not edit |
 | Delegation routing | strict header at the start of a `task` item (`Project root:` plus a `bulk-read`/`code-write` marker). Maestro sets only `agent` (`scout`/`sonic`), never `model` |
 | `maestro_git` | `status`, `diff`, `log`, `branch`, `commit`, `push` and `pr`, with no shell, no `force` and no direct push to `main` or `master` |
-| Commit check | with a Verdict approval, compares the requested files with the approved ones; if any falls outside, you choose between approved only (when there are any), all, or cancel. When Verdict stays `unverified` over uncertain authorship, a partial seal may approve only the attributed subset — you can commit just that subset sealed, or everything unsealed |
+| Commit check | with a Verdict approval, compares the requested files with the approved ones; if any falls outside, only the approved ones commit by default and the rest is reported in the result — including the rest requires explicitly asking for it (`includeUnapproved:true`), and those enter unsealed, never as approved. When Verdict stays `unverified` over uncertain authorship, a partial seal approves only the attributed subset, under the same rule. If Verdict answers `verified` with `independent:false` (reviewer or not, e.g. self-review after a provider failure), the result shows the caveat and the durable record grants no full seal |
 | Push/PR notice | computes the real commit interval for the destination (fresh remote refs, never stale local tracking) and classifies each commit from the durable local record: fully approved, approved subset, authorized with reservations (no seal) or external with no record. The destination is validated and pinned (single fetch=push URL, never displayed) and PR uses a fixed `gh --repo`. Pending local changes outside the interval neither enter nor block; a current Verdict technical FAIL blocks commit, push and PR |
 | Subagent barrier | blocks, in their shell, the common Git commands that write, publish or discard work; reading, `git add`, tests and builds stay available |
 | Project discovery | you only name the folder (e.g. "continue OpenRO") and Maestro finds the exact root under the known `Projetos` folders or in the optional local catalog. Each delegation opens with `Project root: <absolute path>`; an ambiguous name is never guessed or asked about |
@@ -50,12 +50,14 @@ Outside the `Projetos` folders, declare projects in the session's `.omp/projects
 {"projects":[{"name":"OpenRO","root":"E:/Projetos/OpenRO","aliases":["ro-local"]}]}
 ```
 
+An entry may declare `generatedCopies` — tracked files a build regenerates and copies (e.g. DLLs): `{"path":"RebuildClient/Assets/Data/GameConfig.dll","source":"RoRebuildServer/GameConfig/bin/Release/netstandard2.0/GameConfig.dll"}` (relative paths with `/`, no spaces, globs or escapes; invalid entries lose only the copies and show up in doctor). With that, the injected block tells the coordinator to restore only accidental post-build copies, before no-mistakes, with the whole literal command `git -C <root> checkout -- <paths>` — allowed for the main agent and subagents only when the copy is byte-identical to the ignored build output under the same root (or already clean), with nothing staged/conflicted, no skip-worktree or symlinks, and no redirecting environment (`GIT_DIR` and kin, `GIT_CONFIG_*`, `BASH_ENV`, etc.). Intentional output and active execution are never replaced through this path.
+
 ## How it works
 
 1. `/maestro once` turns the mode on.
 2. The main agent splits the request and delegates investigation, code and tests to `task` subagents, opening each executor task with the round's `Project root: <absolute directory>` line (one root per round).
 3. With [omp-verdict](https://github.com/bsk-iT/omp-verdict) active, the `verifier` reviews the result.
-4. You confirm the commit, the push and the PR.
+4. When you ask, the main agent publishes commit, push and PR through `maestro_git` with no new prompt — warnings land in the result. With no-mistakes, `axi run --yes --intent ...` / `axi respond --yes` only runs when the pipeline was requested, no authentic technical FAIL stands, and custody allows it; whoever publishes through the pipeline does not publish again through `maestro_git`.
 
 Verdict is optional. Without it, Maestro coordinates as usual and tells you there is no independent approval.
 
