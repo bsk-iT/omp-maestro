@@ -36,8 +36,8 @@ The extension's questions to the user are in Portuguese.
 | Coordination | the main agent delegates with `task`, follows up, asks questions and keeps Obsidian notes; shell, code editing and code reading are blocked for it. Exception: if the `verifier` fails because of a provider error and Verdict allows the main agent to review, it may read code and run tests, but not edit |
 | Delegation routing | strict header at the start of a `task` item (`Project root:` plus a `bulk-read`/`code-write` marker). Maestro sets only `agent` (`scout`/`sonic`), never `model` |
 | `maestro_git` | `status`, `diff`, `log`, `branch`, `commit`, `push` and `pr`, with no shell, no `force` and no direct push to `main` or `master` |
-| Commit check | with a Verdict approval, compares the requested files with the approved ones; if any falls outside, you choose between approved only (when there are any), all, or cancel |
-| Push notice | lists the commits not yet published and flags those with no approval record |
+| Commit check | with a Verdict approval, compares the requested files with the approved ones; if any falls outside, you choose between approved only (when there are any), all, or cancel. When Verdict stays `unverified` over uncertain authorship, a partial seal may approve only the attributed subset — you can commit just that subset sealed, or everything unsealed |
+| Push/PR notice | computes the real commit interval for the destination (fresh remote refs, never stale local tracking) and classifies each commit from the durable local record: fully approved, approved subset, authorized with reservations (no seal) or external with no record. The destination is validated and pinned (single fetch=push URL, never displayed) and PR uses a fixed `gh --repo`. Pending local changes outside the interval neither enter nor block; a current Verdict technical FAIL blocks commit, push and PR |
 | Subagent barrier | blocks, in their shell, the common Git commands that write, publish or discard work; reading, `git add`, tests and builds stay available |
 | Project discovery | you only name the folder (e.g. "continue OpenRO") and Maestro finds the exact root under the known `Projetos` folders or in the optional local catalog. Each delegation opens with `Project root: <absolute path>`; an ambiguous name is never guessed or asked about |
 | Multi-project fleet | one request across several projects becomes a plan of 2 to 10 targets (`maestro_fleet`), delegated one per root. Follow it with `/maestro fleet` and stop it with `/maestro stop`, deleting nothing; with Verdict armed, one project at a time |
@@ -87,7 +87,7 @@ To publish through `maestro_git`, use `/maestro on`: the tool only works while M
 ## Limits
 
 - **Not a sandbox.** Scripts, hooks, MCP tools and commands assembled at run time can get past the subagents' Git barrier.
-- **The approval record lives in memory.** After restarting OMP, earlier commits show up in the push as having no approval record.
+- **The approval record is local and minimal.** Commits approved through `maestro_git` are kept in an append-only file under `~/.omp/maestro/approved-commits/` (outside the repo; only the hashed root, the full commit hash and the classification — no messages, paths or reasons). A missing or corrupt file grants no seal: commits show up as external. The `MAESTRO_REGISTRY_DIR` variable overrides that directory.
 - **Repository hooks run** on the commits and pushes you authorize, as in regular Git.
 - **Name discovery is narrow:** known `Projetos` folders only, exact names, no disk sweep. Beyond them, only the local catalog resolves; with no candidate, the main agent continues with destination-independent work.
 

@@ -34,8 +34,8 @@ Pedir ao modelo para "só coordenar" não impede que ele edite tudo sozinho. O M
 | Coordenação | o principal delega com `task`, acompanha, pergunta e mantém notas do Obsidian; shell, edição e leitura de código ficam bloqueados para ele. Exceção: se o `verifier` cair por falha do provedor e o Verdict liberar o principal como revisor, ele pode ler código e rodar testes, mas não editar |
 | Roteamento de delegação | cabeçalho estrito no início do item (`Project root:` + marcação `bulk-read`/`code-write`). O Maestro fixa só `agent` (`scout`/`sonic`), nunca `model` |
 | `maestro_git` | `status`, `diff`, `log`, `branch`, `commit`, `push` e `pr`, sem shell, sem `force` e sem push direto em `main` ou `master` |
-| Conferência do commit | com uma aprovação do Verdict, compara os arquivos pedidos com os aprovados; se algum estiver fora, você escolhe entre só os aprovados (quando houver), todos ou cancelar |
-| Aviso no push | lista os commits ainda não publicados e marca os que não têm registro de aprovação |
+| Conferência do commit | com uma aprovação do Verdict, compara os arquivos pedidos com os aprovados; se algum estiver fora, você escolhe entre só os aprovados (quando houver), todos ou cancelar. Com o Verdict `unverified` por autoria incerta, um selo parcial pode aprovar só o subconjunto atribuído — você pode commitar só esse subconjunto com selo, ou tudo sem selo |
+| Aviso no push/PR | calcula o intervalo real de commits do destino (refs frescas do remoto, nunca as locais defasadas) e classifica cada um pelo registro local durável: aprovado integral, subconjunto aprovado, autorizado com ressalvas (sem selo) ou externo sem registro. O destino é validado e fixado (URL único fetch=push, nunca exibida) e o PR usa `gh --repo` fixo. Mudanças locais pendentes fora do intervalo não entram nem bloqueiam; um FAIL técnico vigente do Verdict bloqueia commit, push e PR |
 | Barreira nos subagentes | bloqueia no shell deles os comandos comuns de Git que gravam, publicam ou descartam trabalho; leitura, `git add`, testes e compilação continuam livres |
 | Descoberta do projeto | você só diz o nome da pasta (ex.: "continue o OpenRO") e o Maestro acha a raiz exata nas pastas `Projetos` conhecidas ou no catálogo local opcional. Cada delegação abre com `Project root: <caminho absoluto>`; nome ambíguo nunca é chutado nem perguntado |
 | Frota multi-projeto | um pedido em vários projetos vira um plano de 2 a 10 alvos (`maestro_fleet`), delegado um por raiz. Você acompanha com `/maestro fleet` e para tudo com `/maestro stop`, sem apagar nada; com o Verdict armado, um projeto por vez |
@@ -85,7 +85,7 @@ Para publicar pelo `maestro_git`, use `/maestro on`: a ferramenta só funciona c
 ## Limites
 
 - **Não é sandbox.** Scripts, hooks, ferramentas MCP e comandos montados em execução podem escapar da barreira de Git dos subagentes.
-- **O registro de aprovação fica em memória.** Depois de reiniciar o OMP, commits anteriores aparecem no push como "sem registro de aprovação".
+- **O registro de aprovações é local e mínimo.** Commits aprovados pelo `maestro_git` ficam num arquivo append-only em `~/.omp/maestro/approved-commits/` (fora do repo; só raiz hasheada, hash completo do commit e classificação — sem mensagens, caminhos ou motivos). Arquivo ausente ou corrompido não concede selo: os commits aparecem como externos. A variável `MAESTRO_REGISTRY_DIR` muda esse diretório.
 - **Hooks do repositório executam** nos commits e pushes que você autoriza, como no Git normal.
 - **A descoberta por nome é estreita:** só pastas `Projetos` conhecidas, por nome exato, sem varrer o disco. Fora delas, só o catálogo local resolve; sem candidata, o principal segue no que não depende do destino.
 

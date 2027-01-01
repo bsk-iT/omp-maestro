@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +31,10 @@ type VerdictAnswer = {
   mainReview: boolean;
   /** Approved files relative to `root` (contract step 5); absent on an old Verdict. */
   paths?: string[];
+  /** Partial seal: attributed subset approved while the global result stays `unverified`; absent unless a valid independent pass covers part of the current revision. */
+  partialPaths?: string[];
+  /** Additive v1: true ONLY for an authentic FAIL of the current revision (never for absence of review). */
+  technicalFailure?: boolean;
   /** Verdict revision string shown at question time; absent/`null` on old Verdicts and clean trees. */
   revision?: string;
   /** True when the root was fixed manually in the Verdict; absent on old Verdicts. */
@@ -1440,7 +1445,7 @@ const PROTOCOL = [
   "MAESTRO ACTIVE: you coordinate, you do not execute code work yourself.",
   "Delegate every investigation, edit and test run to task subagents: parallelize independent work, give each subagent scope, acceptance criteria and one owner per file, and never let two subagents own the same file.",
   "Require each delivery to state: objective, files changed, decisions taken, verifications run with their results, risks and blockers. Delivery states are completed, blocked, failed and needs_revision; only the Verdict may call work verified — never claim verified yourself.",
-  "Missing evidence means send the delivery back with the specific correction needed; do not assume it. With the Verdict active in this session, call the verifier after accepting a delivery and loop corrections through task until it passes — except when the Verdict reports `unverified` for this revision (for example uncertain authorship): that verdict is terminal for the revision. Stop looping the verifier for it, do not repeat corrections chasing an approval it cannot give, and do not ask the operator to confirm authorship. Tests and technical review by subagents may still run, but never call the work verified yourself. Never rearm, disable or reset the Verdict (or Maestro) to work around an `unverified`; report it plainly in the summary and keep publishing barred while armed.",
+  "Missing evidence means send the delivery back with the specific correction needed; do not assume it. With the Verdict active in this session, call the verifier after accepting a delivery and loop corrections through task until it passes — except when the Verdict reports `unverified` for this revision (for example uncertain authorship): that verdict is terminal for the revision. Stop looping the verifier for it, do not repeat corrections chasing an approval it cannot give, and do not ask the operator to confirm authorship. Tests and technical review by subagents may still run, but never call the work verified yourself. Never rearm, disable or reset the Verdict (or Maestro) to work around an `unverified`; report it plainly in the summary and keep new commits barred while armed (push/pr publish only the already-committed interval through maestro_git's per-commit gate).",
   "Project root per delegation round: before calling task for executors, put as the FIRST line of the task field of EACH executor (implementation, tests and verifier alike) exactly `Project root: <absolute existing directory>` of that round's project — one root per round, never mix projects in the same round; delegate separate rounds per root. Emit the line yourself in the task text; do not rewrite a task that already carries it.",
   "Resolve that directory from session evidence without making the operator type a full path: an absolute path already in the session, the session cwd when it is the project, a discovered candidate injected in this prompt, a valid entry of the local catalog (.omp/projects.json) by catalog name or alias, or maestro_locate_project with the exact folder name mentioned. Never open a blocking question just to pick a folder: if a name stays ambiguous or unresolved after that, continue the work that does not depend on the destination and list the candidates by name in your summary; never ask the operator for a path, never invent one, and never pick arbitrarily among candidates.",
   "Task routing header (the only accepted form, at the very start of the item text — in steps, in the first step only; never in shared batch context): line 1 exactly `Project root: <absolute local existing directory>`, line 2 exactly `Maestro route: bulk-read` (large/multi-file reading with one focused question) or exactly `Maestro route: code-write` followed by line 3 `Reference: <existing file inside that root>` (repetitive mechanical generation only) — Maestro then routes an otherwise default item (no explicit model, no specialist agent) to scout/sonic. No such header, or any extra marker/Reference line anywhere in the item text, routes nothing. Use a marker only when scout/sonic is among this host's available agent profiles; if the spawn fails preflight because the routed profile is unavailable, retry that delegation ONCE without the marker (default profile) — a preflight failure ran nothing, so the retry is safe, but never resend work that already started. Never put a verifier and marked executors in the same batch (Maestro refuses that batch): send the marked executors first and the verifier in a separate call after they settle. Never mark review, verifier, architectural or open-ended debugging work, and never mark code-write without a concrete existing Reference file inside the declared root. Maestro never sets model: explicit agent/model choices always win.",
@@ -1461,8 +1466,87 @@ export default function maestroExtension(pi: ExtensionAPI): void {
   const instanceKey = `instance-${++instanceSeq}`;
   let selfAgentId: string | null = null;
   let selfParentId: string | null = null;
-  /** Hashes of commits maestro_git made with full Verdict approval, this instance only. */
-  const approvedCommits = new Set<string>();
+  /**
+   * Durable local approval registry (outside any repo): one append-only NDJSON file per
+   * canonical repo root (sha256 of the real folded path). Lines carry only the full
+   * commit hash and its classification — no messages, paths, reasons or Verdict text.
+   * Appending (never rewriting) lets tabs/processes record without overwriting each
+   * other; any malformed/conflicting line poisons the whole file (fail closed: no seal).
+   */
+  type CommitRecordKind = "approved-full" | "approved-subset" | "authorized-reservations";
+  const approvedRegistryDir = path.resolve(
+    process.env.MAESTRO_REGISTRY_DIR || path.join(os.homedir(), ".omp", "maestro", "approved-commits"),
+  );
+  const COMMIT_KINDS: Record<string, true> = {
+    "approved-full": true,
+    "approved-subset": true,
+    "authorized-reservations": true,
+  };
+  const registryRootKey = (repoRoot: string): string =>
+    createHash("sha256").update(foldPath(realpathOf(path.resolve(repoRoot)))).digest("hex");
+  const registryFileOf = (repoRoot: string): string =>
+    path.join(approvedRegistryDir, `${registryRootKey(repoRoot)}.ndjson`);
+  const readCommitRegistry = (repoRoot: string): { entries: Map<string, CommitRecordKind>; corrupt: boolean } => {
+    const empty = (corrupt: boolean) => ({ entries: new Map<string, CommitRecordKind>(), corrupt });
+    let content: string;
+    try {
+      content = fs.readFileSync(registryFileOf(repoRoot), "utf8");
+    } catch {
+      return empty(false);
+    }
+    if (content.length > 16 * 1024 * 1024) return empty(true);
+    const lines = content.split("\n");
+    if (lines.length && lines[lines.length - 1] === "") lines.pop();
+    const entries = new Map<string, CommitRecordKind>();
+    const rootKey = registryRootKey(repoRoot);
+    for (const line of lines) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line || "null");
+      } catch {
+        return empty(true);
+      }
+      const body = record(parsed);
+      const hash = text(body?.hash)?.trim().toLowerCase() ?? "";
+      const kind = text(body?.kind) ?? "";
+      if (
+        !body ||
+        Object.keys(body).some((key) => !["v", "root", "hash", "kind"].includes(key)) ||
+        body.v !== 1 ||
+        body.root !== rootKey ||
+        !/^[0-9a-f]{40,64}$/.test(hash) ||
+        COMMIT_KINDS[kind] !== true
+      ) {
+        return empty(true);
+      }
+      const previous = entries.get(hash);
+      if (previous !== undefined && previous !== kind) return empty(true);
+      entries.set(hash, kind as CommitRecordKind);
+    }
+    return { entries, corrupt: false };
+  };
+  const recordCommit = (
+    repoRoot: string,
+    hash: string,
+    kind: CommitRecordKind,
+  ): { recorded: boolean; corrupt: boolean } => {
+    const normalized = hash.trim().toLowerCase();
+    if (!/^[0-9a-f]{40,64}$/.test(normalized)) return { recorded: false, corrupt: false };
+    try {
+      const current = readCommitRegistry(repoRoot);
+      if (current.corrupt) return { recorded: false, corrupt: true };
+      const existing = current.entries.get(normalized);
+      if (existing === kind) return { recorded: true, corrupt: false };
+      if (existing !== undefined) return { recorded: false, corrupt: false };
+      fs.mkdirSync(approvedRegistryDir, { recursive: true });
+      const line = `${JSON.stringify({ v: 1, root: registryRootKey(repoRoot), hash: normalized, kind })}\n`;
+      fs.appendFileSync(registryFileOf(repoRoot), line, { flag: "a" });
+      const after = readCommitRegistry(repoRoot);
+      return { recorded: !after.corrupt && after.entries.get(normalized) === kind, corrupt: after.corrupt };
+    } catch {
+      return { recorded: false, corrupt: false };
+    }
+  };
   /** Current fleet plan (multi-project request) of this session; null = no plan. */
   let fleet: FleetTarget[] | null = null;
   /** toolCallId -> bound items of a task call not yet settled by its tool_result. */
@@ -1479,9 +1563,6 @@ export default function maestroExtension(pi: ExtensionAPI): void {
     fleet?.find((target) => samePath(target.root, root));
   /** Last principal ctx seen (tool_call/tool_result/command/tool): lifecycle events carry no ctx. */
   let fleetCtx: FleetCtx | null = null;
-  const approvedCommitKey = (repoRoot: string, hash: string): string =>
-    `${foldPath(realpathOf(path.resolve(repoRoot)))}\0${hash.trim().toLowerCase()}`;
-
   const noteAgent = (ctx: { agent?: { kind?: string; id?: string; parentId?: string } }): void => {
     if (typeof ctx.agent?.id === "string" && ctx.agent.id) {
       selfAgentId = ctx.agent.id;
@@ -1545,12 +1626,19 @@ export default function maestroExtension(pi: ExtensionAPI): void {
             Array.isArray(rawPaths) && rawPaths.every((entry) => typeof entry === "string")
               ? [...new Set(rawPaths as string[])]
               : undefined;
+          const rawPartialPaths = body.partialPaths;
+          const partialPaths =
+            Array.isArray(rawPartialPaths) && rawPartialPaths.every((entry) => typeof entry === "string")
+              ? [...new Set(rawPartialPaths as string[])]
+              : undefined;
           answer = {
             result,
             root: text(body.root) ?? null,
             reason: text(body.reason) ?? "",
             mainReview: body.mainReview === true,
             paths,
+            partialPaths,
+            technicalFailure: body.technicalFailure === true ? true : undefined,
             revision: typeof body.revision === "string" && body.revision ? body.revision : undefined,
             pinned: body.pinned === true,
             pinnedBy:
@@ -2824,11 +2912,33 @@ export default function maestroExtension(pi: ExtensionAPI): void {
     BRANCH_NAME_RE.test(name) && !name.includes("..") && !name.endsWith("/") && !name.endsWith(".lock");
 
   type VerdictGate = {
-    kind: "verified" | "partial" | "unapproved" | "blocked";
+    kind: "verified" | "partial" | "partial-paths" | "unapproved" | "blocked" | "technical-failure";
     label: string;
     answer?: VerdictAnswer;
     answers?: VerdictAnswer[];
     revisions?: string[];
+  };
+
+  /**
+   * Usable partial seal from an answer, or null: only a global `unverified` with a root
+   * may carry one, and every entry must be a clean relative path. Anything malformed is
+   * ignored (the answer stays blocked/unapproved exactly as before this field existed).
+   */
+  const validPartialPaths = (answer: VerdictAnswer): string[] | null => {
+    if (answer.result !== "unverified" || !answer.root || typeof answer.revision !== "string" || !answer.revision) return null;
+    if (!Array.isArray(answer.partialPaths) || !answer.partialPaths.length) return null;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const entry of answer.partialPaths) {
+      if (typeof entry !== "string" || !entry.trim()) return null;
+      const normalized = entry.replace(/\\/g, "/");
+      if (normalized.startsWith("/") || /^[a-z]:\//i.test(normalized) || normalized.split("/").includes("..")) return null;
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        out.push(normalized);
+      }
+    }
+    return out.length ? out : null;
   };
 
   const gateRevisions = (answers: VerdictAnswer[]): string[] =>
@@ -2851,16 +2961,42 @@ export default function maestroExtension(pi: ExtensionAPI): void {
       if (!containsRepo && !insideRepo) {
         return { kind: "unapproved", label: `sem aprovação do Verdict para este trabalho (Verdict responde por outro root: ${answer.root})` };
       }
+      // Authentic FAIL outranks even a verified answer for a sub-root (checked after relation).
+      if (answer.technicalFailure === true) {
+        return {
+          kind: "technical-failure",
+          label: `FAIL técnico do Verdict na revisão vigente${typeof answer.revision === "string" && answer.revision ? ` (${answer.revision})` : ""}${answer.reason ? `: ${answer.reason}` : ""}`,
+          answer,
+        };
+      }
       if (answer.result === "verified" && !equal && !containsRepo) {
         // Root strictly inside the repo: approval is real but partial — files outside
         // the root fall into the "fora da revisão" group instead of a blanket warning.
         return { kind: "partial", label: `verified apenas para ${answer.root} — sem aprovação do Verdict para arquivos fora dessa raiz`, answer };
       }
     }
+    // Authentic FAIL of the current revision blocks every mutation op, even past a
+    // reconference; absence of review (no technicalFailure) never reads as FAIL.
+    // It also outranks any partial seal or contradictory `verified` in the same answer.
+    if (answer.technicalFailure === true) {
+      return {
+        kind: "technical-failure",
+        label: `FAIL técnico do Verdict na revisão vigente${typeof answer.revision === "string" && answer.revision ? ` (${answer.revision})` : ""}${answer.reason ? `: ${answer.reason}` : ""}`,
+        answer,
+      };
+    }
     if (answer.result === "verified") return { kind: "verified", label: `verified (${answer.root ?? repoRoot})`, answer };
     if (answer.result === "off") return { kind: "unapproved", label: "sem aprovação do Verdict para este trabalho (Verdict desligado: off)", answer };
     if (answer.result === "clean") {
       return { kind: "unapproved", label: "sem aprovação do Verdict para este trabalho (Verdict clean, sem mudanças)", answer };
+    }
+    const partialPaths = validPartialPaths(answer);
+    if (partialPaths) {
+      return {
+        kind: "partial-paths",
+        label: `aprovado parcial — Verdict unverified: ${partialPaths.length} arquivo(s) atribuído(s) com selo parcial (${answer.root}); demais mudanças sem autoria confirmada`,
+        answer,
+      };
     }
     return {
       kind: "blocked",
@@ -2888,9 +3024,26 @@ export default function maestroExtension(pi: ExtensionAPI): void {
   const combineVerdictAnswers = (answers: VerdictAnswer[], repoRoot: string): VerdictGate => {
     if (!answers.length) return { kind: "unapproved", label: "Verdict ausente", answers, revisions: [] };
     const gates = answers.map((answer) => classifyVerdict(answer, repoRoot));
+    const technical = gates.find((gate) => gate.kind === "technical-failure");
+    if (technical) return { ...technical, answers, revisions: gateRevisions(answers) };
     const blocked = gates.find((gate) => gate.kind === "blocked");
     if (blocked) return { ...blocked, answers, revisions: gateRevisions(answers) };
     const verifiedOnes = gates.filter((gate) => gate.kind === "verified" || gate.kind === "partial");
+    const partialOnes = gates.filter((gate) => gate.kind === "partial-paths");
+    // Precedence: blocked > partial-paths > verified. A partial seal on any related
+    // root carries its restrictions and wording over a full approval elsewhere: no
+    // full-root seal is claimed while a related root stays unverified-partial.
+    if (partialOnes.length) {
+      const labels = [...new Set(partialOnes.map((gate) => gate.label))];
+      if (verifiedOnes.length) labels.push("selo parcial prevalece sobre verified de raiz(es) relacionada(s) — sem selo pleno de raiz");
+      return {
+        kind: "partial-paths",
+        label: labels.join("; "),
+        answer: partialOnes[0].answer,
+        answers,
+        revisions: gateRevisions(answers),
+      };
+    }
     if (verifiedOnes.length) {
       return {
         kind: verifiedOnes.some((gate) => gate.kind === "partial") ? "partial" : "verified",
@@ -3169,15 +3322,19 @@ export default function maestroExtension(pi: ExtensionAPI): void {
           path.relative(repoRoot, path.resolve(repoRoot, entry)).replace(/\\/g, "/");
         const requestedFold = (entry: string): string =>
           foldPath(realpathOf(path.resolve(repoRoot, entry)));
-        /** Approved folds (union over every verified related root) plus a display label per entry; null when any verified answer carries no usable paths. */
+        /**
+         * Approved folds (union over every verified related root, plus any usable partial
+         * seal) plus a display label per entry; null when a verified answer carries no
+         * usable paths (old Verdict) or no answer carries any approval at all.
+         */
         const approvedFoldMap = (answers: VerdictAnswer[]): Map<string, string> | null => {
           const verified = answers.filter((answer) => answer.result === "verified");
-          if (!verified.length) return null;
+          const partials = answers.filter((answer) => validPartialPaths(answer));
+          if (!verified.length && !partials.length) return null;
           const map = new Map<string, string>();
-          for (const answer of verified) {
-            if (!answer.root || !answer.paths) return null;
-            const rootAbsolute = path.resolve(ctx.cwd, answer.root);
-            for (const entry of answer.paths) {
+          const addEntries = (answer: VerdictAnswer, entries: readonly string[]): void => {
+            const rootAbsolute = path.resolve(ctx.cwd, answer.root as string);
+            for (const entry of entries) {
               const absolute = path.resolve(rootAbsolute, entry);
               // Only approvals inside that Verdict root count; `../` escapes never approve.
               const rootRel = path.relative(rootAbsolute, absolute).replace(/\\/g, "/");
@@ -3186,7 +3343,12 @@ export default function maestroExtension(pi: ExtensionAPI): void {
               const insideRepo = rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
               map.set(foldPath(realpathOf(absolute)), insideRepo ? rel : entry);
             }
+          };
+          for (const answer of verified) {
+            if (!answer.root || !answer.paths) return null;
+            addEntries(answer, answer.paths);
           }
+          for (const answer of partials) addEntries(answer, validPartialPaths(answer) as string[]);
           return map;
         };
         /** Pending-change folds (`-z` so renames arrive as two fields the parser joins back). */
@@ -3272,25 +3434,373 @@ export default function maestroExtension(pi: ExtensionAPI): void {
           return null;
         };
 
-        const unpublishedLines = async (): Promise<string[]> => {
-          const count = await runOp("git", ["--no-pager", "--literal-pathspecs", "rev-list", "--count", "HEAD", "--not", "--remotes"]);
-          const total = count.code === 0 ? Number.parseInt(count.stdout.trim(), 10) : Number.NaN;
-          if (!Number.isFinite(total)) return ["Commits ainda não publicados: não foi possível listar."];
-          if (total === 0) return ["Commits ainda não publicados: nenhum."];
-          const logRun = await runOp("git", ["--no-pager", "--literal-pathspecs", "log", "--format=%H%x09%s", "-n", "20", "HEAD", "--not", "--remotes"]);
-          const lines: string[] = [`Commits ainda não publicados (${total}):`];
-          if (logRun.code === 0) {
-            for (const line of logRun.stdout.split(/\r?\n/)) {
-              if (!line.trim()) continue;
-              const tab = line.indexOf("\t");
-              const hash = (tab >= 0 ? line.slice(0, tab) : line).trim();
-              const subject = stripControlChars(tab >= 0 ? line.slice(tab + 1) : "").replace(/\s+/g, " ").trim().slice(0, 120);
-              const mark = approvedCommits.has(approvedCommitKey(repoRoot, hash)) ? "" : " — sem registro de aprovação";
-              lines.push(`${hash.slice(0, 8)} ${subject}${mark}`.trimEnd());
+        /**
+         * Real publication interval for push/pr, resolved from FRESH remote refs
+         * (`ls-remote`, read-only — never the possibly-stale local tracking refs and
+         * never an indiscriminate `--not --remotes`). Push: local HEAD minus the
+         * destination branch tip; a brand-new remote branch excludes every current
+         * head OF THAT REMOTE, so already-published history is not relisted. PR: the
+         * remote head of the current branch minus the fresh base tip. The plan is
+         * re-resolved after confirmation and must match exactly before executing.
+         */
+        type PublishCategory = CommitRecordKind | "external";
+        type PublishPlan = {
+          branch: string;
+          remote: string;
+          headHash: string;
+          localHeadHash: string;
+          base: string;
+          baseTip: string | null;
+          remoteTip: string | null;
+          hashes: string[];
+          lines: string[];
+          counts: Record<PublishCategory, number>;
+          corrupt: boolean;
+          destHash: string;
+          slug: string | null;
+          unknownTips: number;
+          fingerprint: string;
+        };
+        const HASH_RE = /^[0-9a-f]{40,64}$/;
+        /** Error text may echo the destination URL — never surface it (it can carry credentials). */
+        const scrubDest = (value: string, secrets: string[]): string =>
+          secrets
+            .reduce((acc, secret) => (secret ? acc.split(secret).join("<destino>") : acc), value)
+            .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, "$1<redacted>@");
+        const lsRemoteRefs = async (
+          remote: string,
+          refs: string[],
+          secrets: string[] = [],
+        ): Promise<{ refs: Map<string, string>; error: string }> => {
+          const empty = { refs: new Map<string, string>(), error: "" };
+          if (!remote || remote.startsWith("-")) return { ...empty, error: "remoto inválido" };
+          const run = await runOp("git", ["--no-pager", "--literal-pathspecs", "ls-remote", remote, ...refs]);
+          if (run.code !== 0) return { ...empty, error: scrubDest(limitOutput(run.combined), secrets) };
+          const refsFound = new Map<string, string>();
+          for (const line of run.stdout.split(/\r?\n/)) {
+            const tab = line.indexOf("\t");
+            if (tab <= 0) continue;
+            const hash = line.slice(0, tab).trim().toLowerCase();
+            const ref = line.slice(tab + 1).trim();
+            if (HASH_RE.test(hash) && ref) refsFound.set(ref, hash);
+          }
+          return { refs: refsFound, error: "" };
+        };
+        /**
+         * Which of these hashes exist as commit objects locally, in ONE batch spawn
+         * (`cat-file --batch-check` on stdin; pi.exec cannot feed stdin, hence the
+         * direct spawn like the temp-index path). Remote tips from `ls-remote` may
+         * name objects this clone never fetched — feeding them to rev-list would fail.
+         */
+        const localExistingCommits = async (hashes: string[]): Promise<Set<string>> => {
+          const wanted = [...new Set(hashes.filter((hash) => HASH_RE.test(hash)))];
+          const existing = new Set<string>();
+          if (!wanted.length) return existing;
+          const { promise, resolve } = Promise.withResolvers<ExecDone>();
+          const child = spawn("git", ["--no-pager", "--literal-pathspecs", "cat-file", "--batch-check"], {
+            cwd: repoRoot,
+            signal,
+            windowsHide: true,
+          });
+          let stdout = "";
+          let stderr = "";
+          child.stdout?.on("data", (chunk: Buffer) => {
+            stdout += chunk.toString();
+          });
+          child.stderr?.on("data", (chunk: Buffer) => {
+            stderr += chunk.toString();
+          });
+          child.on("error", () => resolve({ code: 1, stdout, stderr, combined: stderr }));
+          child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr, combined: [stdout, stderr].filter(Boolean).join("\n") }));
+          child.stdin?.write(`${wanted.join("\n")}\n`);
+          child.stdin?.end();
+          const doneBatch = await promise;
+          if (doneBatch.code !== 0) return existing;
+          for (const line of doneBatch.stdout.split(/\r?\n/)) {
+            const match = /^([0-9a-f]{40,64}) commit(?:\s|$)/i.exec(line.trim());
+            if (match) existing.add(match[1].toLowerCase());
+          }
+          return existing;
+        };
+        /** GitHub `owner/repo` slug from a remote URL, or null (never returns credentials/host secrets). */
+        const githubSlug = (rawUrl: string): string | null => {
+          const url = rawUrl.trim().replace(/\/+$/, "").replace(/\.git$/i, "");
+          const schemeForm = /^[a-z][a-z0-9+.-]*:\/\/(?:[^/@]+@)?([^/]+)\/([^/]+)\/([^/]+)$/i.exec(url);
+          const scpForm = schemeForm ? null : /^(?:[^/@]+@)?([^:/]+):([^/]+)\/([^/]+)$/.exec(url);
+          const match = schemeForm ?? scpForm;
+          if (!match) return null;
+          const [, host, owner, repo] = match;
+          if (!["github.com", "ssh.github.com"].includes(host.toLowerCase())) return null;
+          if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo) || repo === "." || repo === "..") return null;
+          return `${owner}/${repo}`;
+        };
+        /**
+         * The one destination a push/PR may target: exactly one fetch URL and one push
+         * URL, identical, non-mirror. The URL itself is only hashed into the plan
+         * fingerprint (never shown, never in argv) so a swap — even to a same-tip
+         * destination — diverges the plan and aborts at revalidation.
+         */
+        const validateRemoteDest = async (
+          remote: string,
+        ): Promise<{ destHash: string; slug: string | null; url: string } | { error: string }> => {
+          // Raw configured URLs (config), NOT `get-url`: get-url expands url.*.insteadOf
+          // rewrites, hiding the configured identity (and its slug) behind the target.
+          const readConfig = async (key: string): Promise<string[]> => {
+            const run = await runOp("git", ["--no-pager", "--literal-pathspecs", "config", "--get-all", key]);
+            if (run.code !== 0) return [];
+            return run.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+          };
+          const fetchUrls = await readConfig(`remote.${remote}.url`);
+          const pushConfigured = await readConfig(`remote.${remote}.pushurl`);
+          const pushUrls = pushConfigured.length ? pushConfigured : fetchUrls;
+          if (fetchUrls.length !== 1 || pushUrls.length !== 1) {
+            return { error: `o remoto ${remote} tem vários ou nenhum URL de fetch/push configurado — destino deve ser único` };
+          }
+          if (fetchUrls[0] !== pushUrls[0]) {
+            return { error: `os URLs de fetch e push do remoto ${remote} diferem — destino ambíguo recusado` };
+          }
+          const readExpanded = async (push: boolean): Promise<string[]> => {
+            const run = await runOp("git", [
+              "--no-pager", "--literal-pathspecs", "remote", "get-url", ...(push ? ["--push"] : []), "--all", remote,
+            ]);
+            if (run.code !== 0) return [];
+            return run.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+          };
+          const expandedFetch = await readExpanded(false);
+          const expandedPush = await readExpanded(true);
+          if (expandedFetch.length !== 1 || expandedPush.length !== 1 || expandedFetch[0] !== expandedPush[0]) {
+            return { error: `os destinos efetivos de fetch/push do remoto ${remote} diferem — destino ambíguo recusado` };
+          }
+          const insteadRulesRun = await runOp("git", [
+            "--no-pager", "--literal-pathspecs", "config", "--get-regexp", "^url\\..*\\.(insteadOf|pushInsteadOf)$",
+          ]);
+          const insteadRules = insteadRulesRun.code === 0
+            ? insteadRulesRun.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).sort().join("\n")
+            : "";
+          const mirror = await runOp("git", ["--no-pager", "--literal-pathspecs", "config", "--get", `remote.${remote}.mirror`]);
+          if (mirror.code === 0 && mirror.stdout.trim().toLowerCase() === "true") {
+            return { error: `o remoto ${remote} é espelho (mirror) — recusado, publicaria refs além da confirmada` };
+          }
+          return {
+            destHash: createHash("sha256").update(`${fetchUrls[0]}\n${insteadRules}\n${expandedFetch[0]}`).digest("hex"),
+            slug: githubSlug(fetchUrls[0]),
+            url: fetchUrls[0],
+          };
+        };
+        const intervalHashes = async (fromHash: string, excludes: string[]): Promise<string[] | null> => {
+          if (!HASH_RE.test(fromHash)) return null;
+          const safeExcludes = excludes.filter((hash) => HASH_RE.test(hash));
+          const run = await runOp("git", [
+            "--no-pager", "--literal-pathspecs", "rev-list", fromHash,
+            ...(safeExcludes.length ? ["--not", ...safeExcludes] : []),
+          ]);
+          if (run.code !== 0) return null;
+          return run.stdout.split(/\r?\n/).map((hash) => hash.trim().toLowerCase()).filter((hash) => HASH_RE.test(hash));
+        };
+        const buildPublishPlan = async (plan: {
+          branch: string;
+          remote: string;
+          headHash: string;
+          localHeadHash: string;
+          base: string;
+          baseTip: string | null;
+          remoteTip: string | null;
+          hashes: string[];
+          destHash: string;
+          slug: string | null;
+          unknownTips: number;
+          seenTips: string[];
+        }): Promise<PublishPlan> => {
+          const registry = readCommitRegistry(repoRoot);
+          const counts: Record<PublishCategory, number> = {
+            "approved-full": 0,
+            "approved-subset": 0,
+            "authorized-reservations": 0,
+            external: 0,
+          };
+          for (const hash of plan.hashes) {
+            const kind = registry.corrupt ? undefined : registry.entries.get(hash);
+            counts[kind ?? "external"] += 1;
+          }
+          const categoryLabel = (hash: string): string => {
+            const kind = registry.corrupt ? undefined : registry.entries.get(hash);
+            if (kind === "approved-full") return "aprovado integral (registro local)";
+            if (kind === "approved-subset") return "subconjunto aprovado (registro local, sem selo integral)";
+            if (kind === "authorized-reservations") return "autorizado com ressalvas, sem selo (registro local)";
+            return registry.corrupt
+              ? "externo, sem registro de aprovação (registro local corrompido)"
+              : "externo, sem registro de aprovação";
+          };
+          const shown = plan.hashes.slice(0, 20);
+          const subjects = new Map<string, string>();
+          if (shown.length) {
+            const logRun = await runOp("git", [
+              "--no-pager", "--literal-pathspecs", "log", "--no-walk", "--format=%H%x09%s", ...shown,
+            ]);
+            if (logRun.code === 0) {
+              for (const line of logRun.stdout.split(/\r?\n/)) {
+                const tab = line.indexOf("\t");
+                if (tab <= 0) continue;
+                subjects.set(
+                  line.slice(0, tab).trim().toLowerCase(),
+                  stripControlChars(line.slice(tab + 1)).replace(/\s+/g, " ").trim().slice(0, 120),
+                );
+              }
             }
           }
-          const listed = lines.length - 1;
-          if (total > listed) lines.push(`… e mais ${total - listed} commit(s) não listados`);
+          const lines = shown.map(
+            (hash) => `${hash.slice(0, 8)} ${(subjects.get(hash) ?? "").trim()} — ${categoryLabel(hash)}`.trimEnd(),
+          );
+          return {
+            ...plan,
+            lines,
+            counts,
+            corrupt: registry.corrupt,
+            fingerprint: [plan.branch, plan.remote, plan.destHash, plan.slug ?? "", plan.headHash, plan.localHeadHash, plan.base, plan.baseTip ?? "", plan.remoteTip ?? "", [...new Set(plan.seenTips)].sort().join(","), String(plan.unknownTips), plan.hashes.join(",")].join("|"),
+          };
+        };
+        const resolvePushPlan = async (
+          remote: string,
+          branch: string,
+          localHeadHash: string,
+        ): Promise<{ plan: PublishPlan } | { error: string }> => {
+          const dest = await validateRemoteDest(remote);
+          if ("error" in dest) return { error: dest.error };
+          const tipRun = await lsRemoteRefs(remote, [`refs/heads/${branch}`], [dest.url]);
+          if (tipRun.error) return { error: `não foi possível consultar o destino ${remote}/${branch}: ${tipRun.error}` };
+          const remoteTip = tipRun.refs.get(`refs/heads/${branch}`) ?? null;
+          let excludes: string[];
+          let unknownTips = 0;
+          let seenTips: string[];
+          if (remoteTip) {
+            seenTips = [remoteTip];
+            const existing = await localExistingCommits([remoteTip]);
+            if (!existing.has(remoteTip)) {
+              return { error: `a ponta do destino ${remote}/${branch} (${remoteTip.slice(0, 12)}) não está no objeto local: execute git fetch ${remote} antes (o maestro_git não executa fetch); nada foi executado` };
+            }
+            const ancestor = await runOp("git", ["--no-pager", "--literal-pathspecs", "merge-base", "--is-ancestor", remoteTip, localHeadHash]);
+            if (ancestor.code !== 0) {
+              return { error: `o destino ${remote}/${branch} (${remoteTip.slice(0, 12)}) não é ancestral do HEAD local (${localHeadHash.slice(0, 12)}): push seria rejeitado ou divergiu — integre antes; nada foi executado` };
+            }
+            excludes = [remoteTip];
+          } else {
+            const headsRun = await lsRemoteRefs(remote, ["refs/heads/*"], [dest.url]);
+            if (headsRun.error) return { error: `não foi possível listar as branches de ${remote}: ${headsRun.error}` };
+            const allTips = [...new Set(headsRun.refs.values())];
+            seenTips = allTips;
+            const existing = await localExistingCommits(allTips);
+            excludes = allTips.filter((tip) => existing.has(tip));
+            unknownTips = allTips.length - excludes.length;
+          }
+          const hashes = await intervalHashes(localHeadHash, excludes);
+          if (!hashes) return { error: "não foi possível calcular o intervalo real do push" };
+          return {
+            plan: await buildPublishPlan({
+              branch, remote, headHash: localHeadHash, localHeadHash,
+              base: "", baseTip: null, remoteTip, hashes,
+              destHash: dest.destHash, slug: dest.slug, unknownTips, seenTips,
+            }),
+          };
+        };
+        const resolvePrPlan = async (
+          branch: string,
+          base: string,
+          localHeadHash: string,
+        ): Promise<{ plan: PublishPlan } | { error: string }> => {
+          const upstreamRun = await runOp("git", ["--no-pager", "--literal-pathspecs", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
+          const upstreamRef = upstreamRun.code === 0 ? upstreamRun.stdout.trim() : "";
+          const upstreamRemote = upstreamRef.startsWith("refs/remotes/")
+            ? upstreamRef.slice("refs/remotes/".length).split("/")[0]
+            : "";
+          let candidates: string[];
+          if (upstreamRemote) {
+            candidates = [upstreamRemote];
+          } else {
+            const listRun = await runOp("git", ["--no-pager", "--literal-pathspecs", "remote"]);
+            candidates = listRun.code === 0 ? listRun.stdout.split(/\r?\n/).map((entry) => entry.trim()).filter(Boolean) : [];
+          }
+          const found: { remote: string; headHash: string; baseTip: string }[] = [];
+          let lastError = "";
+          let anyRunOk = false;
+          let missingBaseRemote = "";
+          for (const remote of candidates) {
+            const run = await lsRemoteRefs(remote, [`refs/heads/${branch}`, `refs/heads/${base}`]);
+            if (run.error) {
+              lastError = run.error;
+              continue;
+            }
+            anyRunOk = true;
+            const headHash = run.refs.get(`refs/heads/${branch}`);
+            if (!headHash) continue;
+            const baseTip = run.refs.get(`refs/heads/${base}`);
+            if (!baseTip) {
+              missingBaseRemote = remote;
+              continue;
+            }
+            found.push({ remote, headHash, baseTip });
+          }
+          if (!found.length && missingBaseRemote) {
+            return { error: `a branch base ${base} não existe no remoto ${missingBaseRemote}; nada foi executado` };
+          }
+          if (!found.length && lastError && !anyRunOk) {
+            return { error: `não foi possível consultar o head remoto da branch ${branch}: ${lastError}` };
+          }
+          if (!found.length) {
+            return {
+              error: upstreamRemote
+                ? `a branch ${branch} não está publicada em ${upstreamRemote} (head remoto não localizado): faça push antes — o pr não publica branch sozinho`
+                : `a branch ${branch} não está publicada em nenhum remoto${lastError ? ` (${lastError})` : ""}: faça push antes — o pr não publica branch sozinho`,
+            };
+          }
+          if (found.length > 1) {
+            return { error: `a branch ${branch} existe publicada em vários remotos (${found.map((entry) => entry.remote).join(", ")}): defina o upstream e peça de novo` };
+          }
+          const [{ remote, headHash, baseTip }] = found;
+          const dest = await validateRemoteDest(remote);
+          if ("error" in dest) return { error: dest.error };
+          if (!dest.slug) {
+            return { error: `o remoto ${remote} não é um destino GitHub reconhecido (host/owner/repo não identificado): o PR exige fixar o destino com gh --repo; nada foi executado` };
+          }
+          const existing = await localExistingCommits([headHash, baseTip]);
+          const missingTip = [headHash, baseTip].find((tip) => !existing.has(tip));
+          if (missingTip) {
+            return { error: `a ponta remota ${missingTip.slice(0, 12)} (head ou base) não está no objeto local: execute git fetch ${remote} antes (o maestro_git não executa fetch); nada foi executado` };
+          }
+          const hashes = await intervalHashes(headHash, [baseTip]);
+          if (!hashes) return { error: "não foi possível calcular o intervalo real do PR" };
+          return {
+            plan: await buildPublishPlan({
+              branch, remote, headHash, localHeadHash, base, baseTip, remoteTip: null, hashes,
+              destHash: dest.destHash, slug: dest.slug, unknownTips: 0, seenTips: [headHash, baseTip],
+            }),
+          };
+        };
+        const publishPlanLines = (plan: PublishPlan): string[] => {
+          const total = plan.hashes.length;
+          const unsealed = plan.counts["authorized-reservations"] + plan.counts.external;
+          const lines: string[] = [
+            plan.base
+              ? `PR: ${plan.remote}/${plan.branch} (${plan.headHash.slice(0, 12)}) → base ${plan.base} (${(plan.baseTip ?? "").slice(0, 12)})`
+              : `Destino do push: ${plan.remote}/${plan.branch} (${plan.remoteTip ? plan.remoteTip.slice(0, 12) : "branch nova no remoto"}) ← HEAD ${plan.headHash.slice(0, 12)}`,
+            `Intervalo real a publicar (${total} commit(s)): aprovado integral: ${plan.counts["approved-full"]}; subconjunto aprovado: ${plan.counts["approved-subset"]}; autorizado com ressalvas: ${plan.counts["authorized-reservations"]}; externo sem registro: ${plan.counts.external}`,
+            ...plan.lines,
+          ];
+          if (total > plan.lines.length) lines.push(`… e mais ${total - plan.lines.length} commit(s) não listados`);
+          if (unsealed > 0) {
+            lines.push(`Atenção: ${unsealed} commit(s) do intervalo estão sem selo integral (autorizado com ressalvas ou externo, sem registro de aprovação integral) — confirmar publica mesmo assim; autorização manual não vira revisão do Verdict.`);
+          }
+          if (plan.counts["approved-subset"] > 0) {
+            lines.push("Subconjunto aprovado vale só para aqueles commits; não é selo integral do intervalo nem da árvore.");
+          }
+          if (plan.corrupt) {
+            lines.push("Registro local de aprovação corrompido/ilegível: nenhum commit recebe selo neste intervalo.");
+          }
+          if (plan.unknownTips > 0) {
+            lines.push(`Limite conservador: ${plan.unknownTips} ponta(s) remota(s) não estão no objeto local, então o intervalo pode incluir commits já publicados por elas — git fetch ${plan.remote} resolveria; nada foi buscado automaticamente.`);
+          }
+          if (plan.base && plan.headHash !== plan.localHeadHash) {
+            lines.push(`O head remoto (${plan.headHash.slice(0, 12)}) difere do HEAD local (${plan.localHeadHash.slice(0, 12)}): o PR cobre só o intervalo do head remoto; commits locais fora dele não entram.`);
+          }
           return lines;
         };
 
@@ -3371,6 +3881,8 @@ export default function maestroExtension(pi: ExtensionAPI): void {
         const needsVerdict = op !== "branch";
         let branchName = "";
         let remoteName = "";
+        let publishBase = "";
+        let publishPlan: PublishPlan | null = null;
         let actionLabel = "";
         let filesLabel = "—";
         let messageLabel = "";
@@ -3411,18 +3923,50 @@ export default function maestroExtension(pi: ExtensionAPI): void {
           const base = text(args.base) ?? "";
           if (!title.trim() || !body.trim()) return fail("Maestro Git: pr requires a title and a body.", { op });
           if (!base || !validBranchName(base)) return fail(`Maestro Git: invalid base branch "${base}".`, { op });
+          branchName = await branchNow();
+          if (!branchName || branchName === "HEAD") return fail("Maestro Git: cannot open a PR from a detached HEAD.", { op });
+          publishBase = base;
           actionLabel = `criar PR com base em ${base}`;
           filesLabel = `branch atual -> ${base}`;
           messageLabel = title;
         }
 
-        const pendingCommits = op === "push" || op === "pr" ? await unpublishedLines() : [];
-
         let gate: VerdictGate | undefined;
         if (needsVerdict) {
           gate = queryVerdictGate(sessionId, repoRoot);
-          if (gate.kind === "blocked") {
+          // Authentic technical FAIL blocks every mutation op before any question.
+          if (gate.kind === "technical-failure") {
+            return fail(`Maestro Git: blocked before confirmation — ${gate.label}. Nothing was asked or executed.`, { op });
+          }
+          // Tree-state blocks bind the commit (which publishes the tree); push/pr
+          // publish the resolved commit interval instead, classified per commit below.
+          if (op === "commit" && gate.kind === "blocked") {
             return fail(`Maestro Git: blocked before confirmation — ${gate.label}. Fix the verification state first; nothing was asked or executed.`, { op });
+          }
+        }
+
+        let pendingCommits: string[] = [];
+        if (op === "push" || op === "pr") {
+          const headRun = await runOp("git", ["--no-pager", "--literal-pathspecs", "rev-parse", "--verify", "-q", "HEAD"]);
+          const localHead = headRun.code === 0 ? headRun.stdout.trim().toLowerCase() : "";
+          if (!HASH_RE.test(localHead)) return fail("Maestro Git: não foi possível ler o HEAD local; nada foi perguntado ou executado.", { op });
+          const resolved =
+            op === "push"
+              ? await resolvePushPlan(remoteName, branchName, localHead)
+              : await resolvePrPlan(branchName, publishBase, localHead);
+          if ("error" in resolved) return fail(`Maestro Git: ${resolved.error}.`, { op });
+          publishPlan = resolved.plan;
+          if (!publishPlan.hashes.length) {
+            return fail(
+              op === "push"
+                ? `Maestro Git: nada para publicar — o intervalo real para ${remoteName}/${branchName} está vazio (${localHead.slice(0, 12)} já está no destino); nada foi perguntado ou executado.`
+                : `Maestro Git: nada para publicar — o intervalo real do PR ${branchName} → ${publishBase} está vazio; nada foi perguntado ou executado.`,
+              { op },
+            );
+          }
+          pendingCommits = publishPlanLines(publishPlan);
+          if ((await pendingFolds()).size) {
+            pendingCommits.push("Mudanças locais pendentes não entram nesta publicação: o intervalo acima é só de commits já feitos.");
           }
         }
 
@@ -3434,9 +3978,14 @@ export default function maestroExtension(pi: ExtensionAPI): void {
         let approvedMap: Map<string, string> | null = null;
         let pathsUnknown = false;
         let pendingApprovedOutside: string[] = [];
-        if (op === "commit" && (gate?.kind === "verified" || gate?.kind === "partial")) {
+        if (op === "commit" && (gate?.kind === "verified" || gate?.kind === "partial" || gate?.kind === "partial-paths")) {
           approvedMap = approvedFoldMap(gate.answers ?? []);
           if (!approvedMap) {
+            // A partial seal that cannot be checked never degrades into a plain
+            // confirmation: nothing is asked or executed.
+            if (gate.kind === "partial-paths") {
+              return fail("Maestro Git: a lista do selo parcial do Verdict não pôde ser conferida; nada foi executado. Peça de novo.", { op });
+            }
             pathsUnknown = true;
           } else {
             for (const entry of rawPaths) {
@@ -3477,24 +4026,36 @@ export default function maestroExtension(pi: ExtensionAPI): void {
           }
           const approvedList = approvedRequested.length ? approvedRequested.map(repoRelative).join("\n") : "(nenhum)";
           const unapprovedList = unapprovedRequested.map(repoRelative).join("\n");
-          const groups = `Arquivos aprovados:\n${approvedList}\nFora da revisão do Verdict:\n${unapprovedList}`;
+          // Partial seal (global `unverified`): the outside group is stated as uncertain
+          // authorship, and "all" is never presented as sealed.
+          const partialMode = gate?.kind === "partial-paths";
+          const todosLabel = partialMode ? "Commitar todos sem selo" : "Commitar todos";
+          const groups = partialMode
+            ? `Arquivos aprovados (selo parcial):\n${approvedList}\nFora do selo parcial — autoria incerta/não confirmada:\n${unapprovedList}`
+            : `Arquivos aprovados:\n${approvedList}\nFora da revisão do Verdict:\n${unapprovedList}`;
           const question = [
             `Maestro Git: confirmar commit — ${rawPaths.length} arquivo(s)${messageLabel ? `, mensagem: ${messageLabel}` : ""}`,
             verdictLine,
+            ...(partialMode ? ["Fora do selo parcial, a autoria é incerta/não confirmada — nada ali é aprovado."] : []),
             "Como commitar?",
           ].join("\n");
           const options = [
             ...(approvedRequested.length
-              ? [{ label: "Commitar só os aprovados", description: `Commite apenas os aprovados.\n${groups}` }]
+              ? [{ label: "Commitar só os aprovados", description: `Commite apenas os aprovados (com selo).\n${groups}` }]
               : []),
-            { label: "Commitar todos", description: `Commite todos os ${rawPaths.length} arquivo(s), incluindo os fora da revisão.\n${groups}` },
+            {
+              label: todosLabel,
+              description: partialMode
+                ? `Commite todos os ${rawPaths.length} arquivo(s) SEM selo do Verdict, incluindo os de autoria incerta.\n${groups}`
+                : `Commite todos os ${rawPaths.length} arquivo(s), incluindo os fora da revisão.\n${groups}`,
+            },
             { label: "Cancelar", description: `Não commitar nada.\n${groups}` },
           ];
           const choice: unknown = await ctx.ui.select(question, options);
           if (choice === "Commitar só os aprovados") {
             commitPaths = approvedRequested;
             commitFullyApproved = true;
-          } else if (choice === "Commitar todos") {
+          } else if (choice === todosLabel) {
             commitPaths = rawPaths;
           } else {
             return fail(`Maestro Git: "commit" cancelled by the operator; nothing was executed.`, { op });
@@ -3510,6 +4071,9 @@ export default function maestroExtension(pi: ExtensionAPI): void {
             ...(messageLabel ? [`Mensagem: ${messageLabel}`] : []),
             ...pendingCommits,
             ...(pathsUnknown ? ["Arquivos do Verdict: não foi possível conferir os arquivos (a resposta não trouxe paths; Verdict antigo?)."] : []),
+            ...(gate?.kind === "partial-paths" && op === "commit"
+              ? ["Selo parcial: vale somente para os arquivos aprovados pedidos; mudanças fora deles seguem unverified e sem selo."]
+              : []),
             ...(pendingApprovedOutside.length
               ? ["Aviso: arquivos aprovados com mudança pendente fora deste commit:", ...pendingApprovedOutside.map((entry) => `- ${entry}`)]
               : []),
@@ -3520,18 +4084,32 @@ export default function maestroExtension(pi: ExtensionAPI): void {
           if (!accepted) return fail(`Maestro Git: "${op}" declined by the operator; nothing was executed.`, { op });
         }
 
+        // Seal eligibility is decided at confirmation time ("só aprovados" or every
+        // requested file approved); a later gain in the fresh map never elevates a
+        // "todos sem selo" commit into a sealed one.
+        const sealEligibleAtConfirm = commitFullyApproved;
         if (needsVerdict && gate) {
           const fresh = queryVerdictGate(sessionId, repoRoot);
-          if (fresh.kind === "blocked") {
+          if (fresh.kind === "technical-failure") {
             return fail(`Maestro Git: blocked after confirmation — ${fresh.label}. Nothing was executed.`, { op });
           }
-          if ((gate.kind === "verified" || gate.kind === "partial") && fresh.kind !== "verified" && fresh.kind !== "partial") {
+          if (op === "commit" && fresh.kind === "blocked") {
+            return fail(`Maestro Git: blocked after confirmation — ${fresh.label}. Nothing was executed.`, { op });
+          }
+          if (op === "commit" && gate.kind === "partial-paths" && !(fresh.revisions ?? []).length) {
+            return fail("Maestro Git: a revisão do Verdict veio vazia na reconferência do selo parcial; nada foi executado. Peça novamente.", { op });
+          }
+          if (
+            op === "commit" &&
+            (gate.kind === "verified" || gate.kind === "partial" || gate.kind === "partial-paths") &&
+            !(fresh.kind === "verified" || fresh.kind === "partial" || fresh.kind === "partial-paths")
+          ) {
             return fail(
               `Maestro Git: the Verdict approval changed during confirmation (${fresh.label}); nothing was executed. Ask again.`,
               { op },
             );
           }
-          if (gate.revisions?.length && (fresh.revisions ?? []).join("|") !== gate.revisions.join("|")) {
+          if (op === "commit" && gate.revisions?.length && (fresh.revisions ?? []).join("|") !== gate.revisions.join("|")) {
             return fail(
               `Maestro Git: a revisão do Verdict mudou durante a confirmação (revision ${gate.revisions.join("|")} → ${(fresh.revisions ?? []).join("|") || "<none>"}); nada foi executado. Peça novamente.`,
               { op },
@@ -3549,7 +4127,14 @@ export default function maestroExtension(pi: ExtensionAPI): void {
                 { op },
               );
             }
-            commitFullyApproved = commitPaths.every((entry) => freshMap.has(requestedFold(entry)));
+            // Any change to the approved set itself (gain or loss) rejects: the
+            // operator confirmed against the initial set, never against a new one.
+            const sameApprovedSet =
+              freshMap.size === approvedMap.size && [...approvedMap.keys()].every((fold) => freshMap.has(fold));
+            if (!sameApprovedSet) {
+              return fail("Maestro Git: o conjunto de arquivos aprovados do Verdict mudou durante a confirmação; nada foi executado. Peça novamente.", { op });
+            }
+            commitFullyApproved = sealEligibleAtConfirm && commitPaths.every((entry) => freshMap.has(requestedFold(entry)));
           }
           if (op === "commit") {
             const progressAgain = await inProgressLabel();
@@ -3559,6 +4144,24 @@ export default function maestroExtension(pi: ExtensionAPI): void {
           }
         }
 
+        if ((op === "push" || op === "pr") && publishPlan) {
+          const branchAgain = await branchNow();
+          const headAgainRun = await runOp("git", ["--no-pager", "--literal-pathspecs", "rev-parse", "--verify", "-q", "HEAD"]);
+          const headAgain = headAgainRun.code === 0 ? headAgainRun.stdout.trim().toLowerCase() : "";
+          if (branchAgain !== branchName || !HASH_RE.test(headAgain)) {
+            return fail(`Maestro Git: a branch/HEAD mudou durante a confirmação (${branchName} → ${branchAgain || "<none>"}); nada foi executado. Peça novamente.`, { op });
+          }
+          const resolvedAgain =
+            op === "push"
+              ? await resolvePushPlan(remoteName, branchName, headAgain)
+              : await resolvePrPlan(branchName, publishBase, headAgain);
+          if ("error" in resolvedAgain) {
+            return fail(`Maestro Git: blocked after confirmation — ${resolvedAgain.error}. Nothing was executed.`, { op });
+          }
+          if (resolvedAgain.plan.fingerprint !== publishPlan.fingerprint) {
+            return fail("Maestro Git: o intervalo/destino mudou durante a confirmação (HEAD, branch, destino ou base); nada foi executado. Peça novamente.", { op });
+          }
+        }
         if (op === "branch") {
           const result = await runOp("git", ["--no-pager", "--literal-pathspecs", "checkout", "-b", branchName]);
           return done(op, result, `Branch ${branchName} created and checked out in ${repoRoot}:`);
@@ -3653,8 +4256,43 @@ export default function maestroExtension(pi: ExtensionAPI): void {
               const removed = await runTemp(["--no-pager", "--literal-pathspecs", "rm", "-r", "--cached", "--ignore-unmatch", "-q", "--", entry]);
               if (removed.code !== 0) return done(op, removed, "Maestro Git: staging the replaced-file deletion failed; nothing was committed:");
             }
-            const added = await runTemp(["--no-pager", "--literal-pathspecs", "add", "-A", "--", ...commitPaths]);
-            if (added.code !== 0) return done(op, added, "Maestro Git: staging the given paths failed; nothing was committed:");
+            // Staging split: paths already in the temp index (tracked in HEAD, or
+            // carried staged entries) go through `add -u`, which updates tracked
+            // content/deletions even under ignored directories (e.g. a tracked DLL
+            // in bin/) where plain `add -A -- <path>` refuses as ignored. Paths not
+            // in the temp index are new: a git-ignored new path is refused outright,
+            // never forced in.
+            const tempListed = await runTemp(["--no-pager", "--literal-pathspecs", "ls-files", "-z", "--", ...commitPaths]);
+            if (tempListed.code !== 0) return done(op, tempListed, "Maestro Git: staging the given paths failed; nothing was committed:");
+            const inTempFolds = new Set(tempListed.stdout.split("\0").filter(Boolean).map(requestedFold));
+            const trackedPaths = commitPaths.filter((entry) => inTempFolds.has(requestedFold(entry)));
+            const newPaths = commitPaths.filter((entry) => !inTempFolds.has(requestedFold(entry)));
+            if (newPaths.length) {
+              // Stdin entries are literal pathnames; --literal-pathspecs would be
+              // misread as pathspec magic by check-ignore's stdin mode.
+              const checkIgnored = await runTemp(
+                ["--no-pager", "check-ignore", "-z", "--stdin"],
+                `${newPaths.join("\0")}\0`,
+              );
+              if (checkIgnored.code !== 0 && checkIgnored.code !== 1) {
+                return done(op, checkIgnored, "Maestro Git: staging the given paths failed; nothing was committed:");
+              }
+              const ignoredNew = checkIgnored.stdout.split("\0").filter(Boolean);
+              if (ignoredNew.length) {
+                return fail(
+                  `Maestro Git: caminho(s) novo(s) ignorado(s) pelo Git não entra(m) no commit sem forçar: ${repoRelative(ignoredNew[0])}${ignoredNew.length > 1 ? ` (+${ignoredNew.length - 1})` : ""}; nada foi executado.`,
+                  { op },
+                );
+              }
+            }
+            if (trackedPaths.length) {
+              const updated = await runTemp(["--no-pager", "--literal-pathspecs", "add", "-u", "--", ...trackedPaths]);
+              if (updated.code !== 0) return done(op, updated, "Maestro Git: staging the given paths failed; nothing was committed:");
+            }
+            if (newPaths.length) {
+              const added = await runTemp(["--no-pager", "--literal-pathspecs", "add", "-A", "--", ...newPaths]);
+              if (added.code !== 0) return done(op, added, "Maestro Git: staging the given paths failed; nothing was committed:");
+            }
             // Full diff of the temp index against HEAD (no pathspec): anything outside
             // the confirmed list — a directory swapped for a file deleting children, a
             // submodule gitlink plus a stray — aborts before the commit exists.
@@ -3771,8 +4409,20 @@ export default function maestroExtension(pi: ExtensionAPI): void {
             if (!postFailure && sync.code !== 0) {
               warnings.push(`Aviso: o índice real não foi sincronizado (${sync.combined.trim()}); o commit está válido. Corrija com: git reset -q -- ${syncPaths.join(" ")}`);
             }
-            if (commitFullyApproved && !postFailure && treeMatchesPlanned && !hookExtras.length && newHead) {
-              approvedCommits.add(approvedCommitKey(repoRoot, newHead));
+            if (!postFailure && treeMatchesPlanned && !hookExtras.length && newHead) {
+              const recordKind: CommitRecordKind = commitFullyApproved
+                ? gate?.kind === "partial-paths" || approvedRequested.length < rawPaths.length
+                  ? "approved-subset"
+                  : "approved-full"
+                : "authorized-reservations";
+              const recorded = recordCommit(repoRoot, newHead, recordKind);
+              if (!recorded.recorded) {
+                warnings.push(
+                  recorded.corrupt
+                    ? "Aviso: o registro local de aprovação está corrompido/ilegível — este commit não foi registrado e aparece como externo sem selo."
+                    : "Aviso: este commit não foi registrado no registro local de aprovação — ele aparece como externo sem selo.",
+                );
+              }
             }
             return done(op, result, ["Committed exactly the given paths:", ...warnings].join("\n"));
           } finally {
@@ -3780,8 +4430,22 @@ export default function maestroExtension(pi: ExtensionAPI): void {
           }
         }
         if (op === "push") {
-          const result = await runOp("git", ["--no-pager", "--literal-pathspecs", "push", "-u", remoteName, branchName]);
-          return done(op, result, `Pushed ${branchName} to ${remoteName}:`);
+          const confirmedHash = publishPlan?.headHash ?? "";
+          if (!HASH_RE.test(confirmedHash)) {
+            return fail("Maestro Git: o plano confirmado não fixou o hash a publicar; nada foi executado. Peça novamente.", { op });
+          }
+          const result = await runOp("git", ["--no-pager", "--literal-pathspecs", "push", "-u", "--no-tags", "--no-follow-tags", "--no-recurse-submodules", remoteName, `${confirmedHash}:refs/heads/${branchName}`]);
+          let trackingNote = "";
+          if (result.code === 0) {
+            // `-u` does not learn the upstream from a hash refspec; restore the usual
+            // tracking now that exactly the confirmed hash is published.
+            const tracking = await runOp("git", ["--no-pager", "--literal-pathspecs", "branch", `--set-upstream-to=${remoteName}/${branchName}`, branchName]);
+            if (tracking.code !== 0) trackingNote = `\nAviso: o tracking da branch não foi fixado (${scrubDest(limitOutput(tracking.combined), [])}); fixe com: git branch --set-upstream-to=${remoteName}/${branchName} ${branchName}`;
+          }
+          return done(op, result, `Pushed ${branchName} to ${remoteName}:${trackingNote}`);
+        }
+        if (!publishPlan?.slug) {
+          return fail("Maestro Git: o destino GitHub do PR não foi fixado (sem --repo validado); nada foi executado. Peça novamente.", { op });
         }
         const result = await runOp("gh", [
           "pr",
@@ -3792,6 +4456,10 @@ export default function maestroExtension(pi: ExtensionAPI): void {
           text(args.body) ?? "",
           "--base",
           text(args.base) ?? "",
+          "--head",
+          branchName,
+          "--repo",
+          publishPlan.slug,
         ]);
         return done(op, result, "Pull request created:");
       } catch (error) {
